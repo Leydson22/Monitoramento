@@ -1,0 +1,6 @@
+{
+  "name": "NetPulse Local — Monitoramento de Ativos de Rede",
+  "description": "Sistema local responsivo de gestão de usuários por níveis de acesso, cadastro de ativos de rede e monitoramento em tempo real de telemetria, ping e logs de inatividade.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

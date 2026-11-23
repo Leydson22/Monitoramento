@@ -1,0 +1,121 @@
+export type UserRole = 'admin' | 'operador' | 'monitoramento';
+
+export type AssetType = 'servidor' | 'switch' | 'periferico';
+
+export type AlertMode = 'tela' | 'email' | 'ambos';
+
+export type AssetStatus = 'online' | 'alerta' | 'offline';
+
+export interface UserRecord {
+  id: number;
+  login_id: string;
+  full_name: string;
+  email: string;
+  department: string;
+  role: UserRole;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NetworkAsset {
+  id: number;
+  name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  location: string;
+  alert_mode: AlertMode;
+  alert_email: string;
+  check_interval_sec: number;
+  cpu_threshold: number;
+  temp_threshold: number;
+  ping_threshold_ms: number;
+  monitoring_enabled: boolean;
+  status: AssetStatus;
+  last_ping_ms: number | null;
+  cpu_usage: number | null;
+  memory_usage: number | null;
+  temperature_c: number | null;
+  network_rx_mbps: number | null;
+  network_tx_mbps: number | null;
+  packet_loss_pct: number;
+  downtime_started_at: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+}
+
+export interface TelemetryPoint {
+  timestamp: string;
+  label: string;
+  ping_ms: number | null;
+  cpu_usage: number | null;
+  memory_usage: number | null;
+  temperature_c: number | null;
+  network_rx_mbps: number | null;
+  network_tx_mbps: number | null;
+  status: AssetStatus;
+}
+
+export interface IncidentLog {
+  id: number;
+  asset_id: number;
+  asset_name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  event_type: 'ping_loss' | 'recovery' | 'threshold_alert' | 'manual_test';
+  severity: 'critico' | 'alerta' | 'info';
+  lost_at: string;
+  recovered_at: string | null;
+  duration_sec: number | null;
+  alert_channel: AlertMode;
+  email_sent: boolean;
+  details: string;
+}
+
+export interface EmailOutboxItem {
+  id: number;
+  recipient: string;
+  subject: string;
+  body: string;
+  category: 'alerta_ativo' | 'recuperacao_senha';
+  delivery_status: 'enviado_smtp' | 'caixa_local';
+  created_at: string;
+}
+
+export interface ActiveScreenAlert {
+  id: string;
+  asset_id: number;
+  asset_name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  severity: 'critico' | 'alerta';
+  alert_mode: AlertMode;
+  message: string;
+  started_at: string;
+}
+
+export interface AuthStatusResponse {
+  needsAdminSetup: boolean;
+  smtpConfigured: boolean;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  user: UserRecord;
+}
+
+export interface MonitoringSnapshotResponse {
+  assets: NetworkAsset[];
+  activeAlerts: ActiveScreenAlert[];
+  engineRunning: boolean;
+  serverTime: string;
+  summary: {
+    total: number;
+    online: number;
+    alerta: number;
+    offline: number;
+    servidores: number;
+    switches: number;
+    perifericos: number;
+  };
+}

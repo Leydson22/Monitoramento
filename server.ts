@@ -1,0 +1,940 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import type { UserRecord, UserRole } from './src/types/models';
+import {
+  generateRecoveryCode,
+  hashPassword,
+  hashRecoveryCode,
+  safeCompareStrings,
+  signSessionToken,
+  verifyPassword,
+  verifyRecoveryCode,
+  verifySessionToken,
+} from './src/server/authLogic';
+import {
+  db,
+  initDatabase,
+  listAllEmailOutbox,
+  mapAssetRow,
+  mapIncidentRow,
+  mapUserRow,
+  type RawAssetRow,
+  type RawIncidentRow,
+  type RawUserRow,
+} from './src/server/db';
+import {
+  clearAssetRuntime,
+  dismissScreenAlert,
+  dispatchEmailNotification,
+  getActiveScreenAlerts,
+  getAssetHistory,
+  isEngineRunning,
+  isSmtpConfigured,
+  setEngineRunning,
+  startMonitoringEngine,
+  toggleSimulatedFault,
+  triggerManualPing,
+} from './src/server/monitorEngine';
+import { buildPythonLocalScript } from './src/server/pythonAgentTemplate';
+import {
+  isValidEmail,
+  validateAssetInput,
+  validateUserInput,
+} from './src/utils/validation';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: UserRecord;
+}
+
+initDatabase();
+startMonitoringEngine();
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '256kb' }));
+
+function getAdminCount(): number {
+  const row = db
+    .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
+    .get() as { count: number };
+  return row.count;
+}
+
+function getConfiguredEnvAdminPasscode(): string | null {
+  const val = process.env.ADMIN_PASSCODE?.trim();
+  return val && val.length > 0 ? val : null;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Autenticação necessária.' });
+    return;
+  }
+  const token = header.slice('Bearer '.length).trim();
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+    return;
+  }
+  const row = db
+    .prepare('SELECT * FROM users WHERE id = ? AND active = 1')
+    .get(payload.uid) as RawUserRow | undefined;
+  if (!row) {
+    res.status(401).json({ error: 'Usuário inativo ou não encontrado.' });
+    return;
+  }
+  req.authUser = mapUserRow(row);
+  next();
+}
+
+function requireRoles(...roles: UserRole[]) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.authUser) {
+      res.status(401).json({ error: 'Autenticação necessária.' });
+      return;
+    }
+    if (!roles.includes(req.authUser.role)) {
+      res.status(403).json({
+        error: 'Seu nível de acesso não permite executar esta operação.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+// ---------- AUTH ROUTES ----------
+
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  const envPass = getConfiguredEnvAdminPasscode();
+  const needsAdminSetup = !envPass && getAdminCount() === 0;
+  res.json({
+    needsAdminSetup,
+    smtpConfigured: isSmtpConfigured(),
+  });
+});
+
+app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
+  const envPass = getConfiguredEnvAdminPasscode();
+  if (envPass) {
+    res.status(409).json({
+      error: 'O administrador local já está configurado via variável de ambiente.',
+    });
+    return;
+  }
+
+  const { full_name, email, department, password } = req.body ?? {};
+  const validationError = validateUserInput(
+    {
+      login_id: 'admin',
+      full_name: String(full_name ?? ''),
+      email: String(email ?? ''),
+      department: String(department ?? 'Infraestrutura TI'),
+      role: 'admin',
+      password: String(password ?? ''),
+    },
+    true,
+  );
+  if (validationError) {
+    res.status(400).json({ error: validationError });
+    return;
+  }
+
+  const claimTx = db.transaction(() => {
+    if (getAdminCount() > 0) {
+      return null;
+    }
+    const nowIso = new Date().toISOString();
+    const passHash = hashPassword(String(password));
+    const info = db
+      .prepare(
+        `INSERT INTO users (login_id, full_name, email, department, role, password_hash, active, created_at, updated_at)
+         VALUES ('admin', ?, ?, ?, 'admin', ?, 1, ?, ?)`,
+      )
+      .run(
+        String(full_name).trim(),
+        String(email).trim().toLowerCase(),
+        String(department || 'Infraestrutura TI').trim(),
+        passHash,
+        nowIso,
+        nowIso,
+      );
+    return db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(Number(info.lastInsertRowid)) as RawUserRow;
+  });
+
+  try {
+    const createdRow = claimTx();
+    if (!createdRow) {
+      res.status(409).json({
+        error: 'O administrador local já foi configurado anteriormente.',
+      });
+      return;
+    }
+    const user = mapUserRow(createdRow);
+    const token = signSessionToken({
+      uid: user.id,
+      login_id: user.login_id,
+      role: user.role,
+    });
+    res.status(201).json({ token, user });
+  } catch {
+    res.status(409).json({
+      error: 'Não foi possível concluir a configuração inicial do administrador.',
+    });
+  }
+});
+
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const loginIdRaw = String(req.body?.login_id ?? '').trim();
+  const passwordRaw = String(req.body?.password ?? '');
+
+  if (!loginIdRaw || !passwordRaw) {
+    res.status(400).json({ error: 'Informe o ID de login e a senha.' });
+    return;
+  }
+
+  const envPass = getConfiguredEnvAdminPasscode();
+
+  // If ADMIN_PASSCODE is set in env, it overrides any fallback hash for 'admin'
+  if (envPass && loginIdRaw.toLowerCase() === 'admin') {
+    if (!safeCompareStrings(passwordRaw, envPass)) {
+      res.status(401).json({ error: 'ID de login ou senha inválidos.' });
+      return;
+    }
+    let adminRow = db
+      .prepare("SELECT * FROM users WHERE lower(login_id) = 'admin'")
+      .get() as RawUserRow | undefined;
+
+    if (!adminRow) {
+      const nowIso = new Date().toISOString();
+      const info = db
+        .prepare(
+          `INSERT INTO users (login_id, full_name, email, department, role, password_hash, active, created_at, updated_at)
+           VALUES ('admin', 'Administrador Local', 'admin@empresa.local', 'Infraestrutura TI', 'admin', ?, 1, ?, ?)`,
+        )
+        .run(hashPassword(envPass), nowIso, nowIso);
+      adminRow = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(Number(info.lastInsertRowid)) as RawUserRow;
+    }
+
+    const user = mapUserRow(adminRow);
+    const token = signSessionToken({
+      uid: user.id,
+      login_id: user.login_id,
+      role: user.role,
+    });
+    res.json({ token, user });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT * FROM users WHERE lower(login_id) = lower(?) OR lower(email) = lower(?)')
+    .get(loginIdRaw, loginIdRaw) as RawUserRow | undefined;
+
+  if (!row || !row.active || !verifyPassword(passwordRaw, row.password_hash)) {
+    res.status(401).json({ error: 'ID de login ou senha inválidos.' });
+    return;
+  }
+
+  const user = mapUserRow(row);
+  const token = signSessionToken({
+    uid: user.id,
+    login_id: user.login_id,
+    role: user.role,
+  });
+  res.json({ token, user });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ user: req.authUser });
+});
+
+app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  const identifier = String(req.body?.identifier ?? '').trim();
+  if (!identifier || identifier.length < 3) {
+    res.status(400).json({ error: 'Informe seu ID de login ou e-mail cadastrado.' });
+    return;
+  }
+
+  const userRow = db
+    .prepare(
+      'SELECT * FROM users WHERE active = 1 AND (lower(login_id) = lower(?) OR lower(email) = lower(?))',
+    )
+    .get(identifier, identifier) as RawUserRow | undefined;
+
+  if (userRow) {
+    const code = generateRecoveryCode();
+    const salt = crypto.randomBytes(12).toString('hex');
+    const codeHash = hashRecoveryCode(code, salt);
+    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+
+    db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(
+      userRow.id,
+    );
+    db.prepare(
+      `INSERT INTO password_resets (user_id, code_salt, code_hash, expires_at)
+       VALUES (?, ?, ?, ?)`,
+    ).run(userRow.id, salt, codeHash, expiresAt);
+
+    await dispatchEmailNotification({
+      recipient: userRow.email,
+      subject: '[NetPulse Local] Código de Recuperação de Senha',
+      body: `Olá ${userRow.full_name},\n\nRecebemos uma solicitação de recuperação de senha para o login "${userRow.login_id}".\n\nSeu código de verificação de 6 dígitos é: ${code}\n\nEste código expira em 15 minutos.`,
+      category: 'recuperacao_senha',
+    });
+  }
+
+  res.json({
+    message: isSmtpConfigured()
+      ? 'Se o cadastro existir, um código de 6 dígitos foi enviado para o e-mail informado.'
+      : 'Se o cadastro existir, o código de 6 dígitos foi gerado e registrado na Caixa de E-mail Local do administrador.',
+    smtpConfigured: isSmtpConfigured(),
+  });
+});
+
+app.post('/api/auth/reset-password', (req: Request, res: Response) => {
+  const identifier = String(req.body?.identifier ?? '').trim();
+  const code = String(req.body?.code ?? '').trim();
+  const newPassword = String(req.body?.newPassword ?? '');
+
+  if (!identifier || !/^\d{6}$/.test(code)) {
+    res.status(400).json({ error: 'Informe o identificador e o código numérico de 6 dígitos.' });
+    return;
+  }
+  if (newPassword.length < 6) {
+    res.status(400).json({ error: 'A nova senha deve ter no mínimo 6 caracteres.' });
+    return;
+  }
+
+  const userRow = db
+    .prepare(
+      'SELECT * FROM users WHERE active = 1 AND (lower(login_id) = lower(?) OR lower(email) = lower(?))',
+    )
+    .get(identifier, identifier) as RawUserRow | undefined;
+
+  if (!userRow) {
+    res.status(400).json({ error: 'Código inválido ou expirado.' });
+    return;
+  }
+
+  const resetRow = db
+    .prepare(
+      `SELECT * FROM password_resets
+       WHERE user_id = ? AND used = 0
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(userRow.id) as
+    | {
+        id: number;
+        user_id: number;
+        code_salt: string;
+        code_hash: string;
+        attempts: number;
+        expires_at: string;
+        used: number;
+      }
+    | undefined;
+
+  if (!resetRow || resetRow.attempts >= 5 || Date.parse(resetRow.expires_at) < Date.now()) {
+    res.status(400).json({ error: 'Código inválido, expirado ou bloqueado por excesso de tentativas.' });
+    return;
+  }
+
+  if (!verifyRecoveryCode(code, resetRow.code_salt, resetRow.code_hash)) {
+    db.prepare('UPDATE password_resets SET attempts = attempts + 1 WHERE id = ?').run(resetRow.id);
+    res.status(400).json({ error: 'Código de verificação incorreto.' });
+    return;
+  }
+
+  const newHash = hashPassword(newPassword);
+  const nowIso = new Date().toISOString();
+  const updateTx = db.transaction(() => {
+    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      newHash,
+      nowIso,
+      userRow.id,
+    );
+    db.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').run(resetRow.id);
+  });
+  updateTx();
+
+  res.json({ message: 'Senha redefinida com sucesso. Você já pode acessar o sistema.' });
+});
+
+// ---------- USER MANAGEMENT (ADMIN ONLY) ----------
+
+app.get('/api/users', requireAuth, requireRoles('admin'), (_req: AuthenticatedRequest, res: Response) => {
+  const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as RawUserRow[];
+  res.json({ users: rows.map(mapUserRow) });
+});
+
+app.post('/api/users', requireAuth, requireRoles('admin'), (req: AuthenticatedRequest, res: Response) => {
+  const { login_id, full_name, email, department, role, password } = req.body ?? {};
+  const err = validateUserInput(
+    {
+      login_id: String(login_id ?? ''),
+      full_name: String(full_name ?? ''),
+      email: String(email ?? ''),
+      department: String(department ?? ''),
+      role: String(role ?? ''),
+      password: String(password ?? ''),
+    },
+    true,
+  );
+  if (err) {
+    res.status(400).json({ error: err });
+    return;
+  }
+
+  const normalizedLogin = String(login_id).trim().toLowerCase();
+  const normalizedEmail = String(email).trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  try {
+    const info = db
+      .prepare(
+        `INSERT INTO users (login_id, full_name, email, department, role, password_hash, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        normalizedLogin,
+        String(full_name).trim(),
+        normalizedEmail,
+        String(department).trim(),
+        String(role),
+        hashPassword(String(password)),
+        nowIso,
+        nowIso,
+      );
+    const created = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(Number(info.lastInsertRowid)) as RawUserRow;
+    res.status(201).json({ user: mapUserRow(created) });
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('UNIQUE')) {
+      res.status(409).json({ error: 'Já existe um usuário com este ID de login ou e-mail.' });
+      return;
+    }
+    res.status(500).json({ error: 'Erro ao cadastrar usuário no banco local.' });
+  }
+});
+
+app.put('/api/users/:id', requireAuth, requireRoles('admin'), (req: AuthenticatedRequest, res: Response) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    res.status(400).json({ error: 'ID de usuário inválido.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+    | RawUserRow
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Usuário não encontrado.' });
+    return;
+  }
+
+  const { login_id, full_name, email, department, role, password, active } = req.body ?? {};
+  const err = validateUserInput(
+    {
+      login_id: String(login_id ?? existing.login_id),
+      full_name: String(full_name ?? existing.full_name),
+      email: String(email ?? existing.email),
+      department: String(department ?? existing.department),
+      role: String(role ?? existing.role),
+      password: password ? String(password) : undefined,
+    },
+    false,
+  );
+  if (err) {
+    res.status(400).json({ error: err });
+    return;
+  }
+
+  const nextActive = typeof active === 'boolean' ? (active ? 1 : 0) : existing.active;
+  const nextRole = String(role ?? existing.role) as UserRole;
+
+  if (existing.role === 'admin' && (nextRole !== 'admin' || nextActive === 0)) {
+    const activeAdmins = (
+      db
+        .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND active = 1")
+        .get() as { count: number }
+    ).count;
+    if (activeAdmins <= 1) {
+      res.status(400).json({
+        error: 'Não é possível desativar ou rebaixar o único administrador ativo do sistema.',
+      });
+      return;
+    }
+  }
+
+  const nextPasswordHash =
+    password && String(password).length >= 6 ? hashPassword(String(password)) : existing.password_hash;
+
+  try {
+    db.prepare(
+      `UPDATE users
+       SET login_id = ?, full_name = ?, email = ?, department = ?, role = ?, password_hash = ?, active = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      String(login_id ?? existing.login_id).trim().toLowerCase(),
+      String(full_name ?? existing.full_name).trim(),
+      String(email ?? existing.email).trim().toLowerCase(),
+      String(department ?? existing.department).trim(),
+      nextRole,
+      nextPasswordHash,
+      nextActive,
+      new Date().toISOString(),
+      userId,
+    );
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as RawUserRow;
+    res.json({ user: mapUserRow(updated) });
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('UNIQUE')) {
+      res.status(409).json({ error: 'ID de login ou e-mail já utilizado por outro usuário.' });
+      return;
+    }
+    res.status(500).json({ error: 'Erro ao atualizar usuário.' });
+  }
+});
+
+app.delete(
+  '/api/users/:id',
+  requireAuth,
+  requireRoles('admin'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const userId = Number(req.params.id);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      res.status(400).json({ error: 'ID de usuário inválido.' });
+      return;
+    }
+    if (req.authUser?.id === userId) {
+      res.status(400).json({ error: 'Você não pode excluir o próprio usuário logado.' });
+      return;
+    }
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+      | RawUserRow
+      | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
+      return;
+    }
+    if (target.role === 'admin' && getAdminCount() <= 1) {
+      res.status(400).json({ error: 'Não é possível remover o único administrador do sistema.' });
+      return;
+    }
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    res.json({ deleted: true });
+  },
+);
+
+app.post(
+  '/api/users/:id/send-recovery',
+  requireAuth,
+  requireRoles('admin'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const userId = Number(req.params.id);
+    const target = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(userId) as
+      | RawUserRow
+      | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'Usuário ativo não encontrado.' });
+      return;
+    }
+
+    const code = generateRecoveryCode();
+    const salt = crypto.randomBytes(12).toString('hex');
+    const codeHash = hashRecoveryCode(code, salt);
+    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+
+    db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(target.id);
+    db.prepare(
+      `INSERT INTO password_resets (user_id, code_salt, code_hash, expires_at)
+       VALUES (?, ?, ?, ?)`,
+    ).run(target.id, salt, codeHash, expiresAt);
+
+    const status = await dispatchEmailNotification({
+      recipient: target.email,
+      subject: '[NetPulse Local] Código de Recuperação de Senha (Emitido pelo Admin)',
+      body: `Olá ${target.full_name},\n\nO administrador gerou um código de recuperação de senha para o login "${target.login_id}".\n\nCódigo de 6 dígitos: ${code}\nValidade: 15 minutos.`,
+      category: 'recuperacao_senha',
+    });
+
+    res.json({
+      message: `Código enviado para ${target.email} (${status === 'enviado_smtp' ? 'SMTP' : 'Caixa Local'}).`,
+      delivery_status: status,
+    });
+  },
+);
+
+// ---------- NETWORK ASSETS ROUTES ----------
+
+app.get('/api/assets', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
+  res.json({ assets: rows.map(mapAssetRow) });
+});
+
+app.post(
+  '/api/assets',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body ?? {};
+    const err = validateAssetInput({
+      name: String(body.name ?? ''),
+      asset_type: String(body.asset_type ?? ''),
+      ip_address: String(body.ip_address ?? ''),
+      location: String(body.location ?? ''),
+      alert_mode: String(body.alert_mode ?? ''),
+      alert_email: String(body.alert_email ?? ''),
+      check_interval_sec: Number(body.check_interval_sec ?? 5),
+      cpu_threshold: Number(body.cpu_threshold ?? 85),
+      temp_threshold: Number(body.temp_threshold ?? 75),
+      ping_threshold_ms: Number(body.ping_threshold_ms ?? 120),
+    });
+    if (err) {
+      res.status(400).json({ error: err });
+      return;
+    }
+
+    const assetType = String(body.asset_type);
+    const isPeripheral = assetType === 'periferico';
+    const nowIso = new Date().toISOString();
+
+    const info = db
+      .prepare(
+        `INSERT INTO network_assets (
+           name, asset_type, ip_address, location, alert_mode, alert_email,
+           check_interval_sec, cpu_threshold, temp_threshold, ping_threshold_ms,
+           monitoring_enabled, status, last_ping_ms, cpu_usage, memory_usage,
+           temperature_c, network_rx_mbps, network_tx_mbps, packet_loss_pct, last_checked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        String(body.name).trim(),
+        assetType,
+        String(body.ip_address).trim(),
+        String(body.location).trim(),
+        String(body.alert_mode),
+        isValidEmail(String(body.alert_email ?? '')) ? String(body.alert_email).trim() : '',
+        Math.round(Number(body.check_interval_sec ?? 5)),
+        Math.min(100, Math.max(30, Math.round(Number(body.cpu_threshold ?? 85)))),
+        Math.min(105, Math.max(40, Math.round(Number(body.temp_threshold ?? 75)))),
+        Math.min(2000, Math.max(10, Math.round(Number(body.ping_threshold_ms ?? 120)))),
+        isPeripheral ? 10.5 : 3.4,
+        isPeripheral ? null : 28.0,
+        isPeripheral ? null : 46.0,
+        isPeripheral ? null : 43.0,
+        isPeripheral ? null : 180.0,
+        isPeripheral ? null : 120.0,
+        nowIso,
+      );
+
+    const created = db
+      .prepare('SELECT * FROM network_assets WHERE id = ?')
+      .get(Number(info.lastInsertRowid)) as RawAssetRow;
+    res.status(201).json({ asset: mapAssetRow(created) });
+  },
+);
+
+app.put(
+  '/api/assets/:id',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const assetId = Number(req.params.id);
+    if (!Number.isInteger(assetId) || assetId <= 0) {
+      res.status(400).json({ error: 'ID de ativo inválido.' });
+      return;
+    }
+    const existing = db.prepare('SELECT * FROM network_assets WHERE id = ?').get(assetId) as
+      | RawAssetRow
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Ativo de rede não encontrado.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const merged = {
+      name: String(body.name ?? existing.name),
+      asset_type: String(body.asset_type ?? existing.asset_type),
+      ip_address: String(body.ip_address ?? existing.ip_address),
+      location: String(body.location ?? existing.location),
+      alert_mode: String(body.alert_mode ?? existing.alert_mode),
+      alert_email: String(body.alert_email ?? existing.alert_email),
+      check_interval_sec: Number(body.check_interval_sec ?? existing.check_interval_sec),
+      cpu_threshold: Number(body.cpu_threshold ?? existing.cpu_threshold),
+      temp_threshold: Number(body.temp_threshold ?? existing.temp_threshold),
+      ping_threshold_ms: Number(body.ping_threshold_ms ?? existing.ping_threshold_ms),
+    };
+
+    const err = validateAssetInput(merged);
+    if (err) {
+      res.status(400).json({ error: err });
+      return;
+    }
+
+    const nextMonitoring =
+      typeof body.monitoring_enabled === 'boolean'
+        ? body.monitoring_enabled
+          ? 1
+          : 0
+        : existing.monitoring_enabled;
+
+    const isPeripheral = merged.asset_type === 'periferico';
+
+    db.prepare(
+      `UPDATE network_assets
+       SET name = ?, asset_type = ?, ip_address = ?, location = ?, alert_mode = ?,
+           alert_email = ?, check_interval_sec = ?, cpu_threshold = ?, temp_threshold = ?,
+           ping_threshold_ms = ?, monitoring_enabled = ?,
+           cpu_usage = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(cpu_usage, 30.0) END,
+           memory_usage = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(memory_usage, 45.0) END,
+           temperature_c = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(temperature_c, 42.0) END,
+           network_rx_mbps = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(network_rx_mbps, 180.0) END,
+           network_tx_mbps = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(network_tx_mbps, 120.0) END
+       WHERE id = ?`,
+    ).run(
+      merged.name.trim(),
+      merged.asset_type,
+      merged.ip_address.trim(),
+      merged.location.trim(),
+      merged.alert_mode,
+      isValidEmail(merged.alert_email) ? merged.alert_email.trim() : '',
+      Math.round(merged.check_interval_sec),
+      Math.min(100, Math.max(30, Math.round(merged.cpu_threshold))),
+      Math.min(105, Math.max(40, Math.round(merged.temp_threshold))),
+      Math.min(2000, Math.max(10, Math.round(merged.ping_threshold_ms))),
+      nextMonitoring,
+      isPeripheral ? 1 : 0,
+      isPeripheral ? 1 : 0,
+      isPeripheral ? 1 : 0,
+      isPeripheral ? 1 : 0,
+      isPeripheral ? 1 : 0,
+      assetId,
+    );
+
+    const updated = db
+      .prepare('SELECT * FROM network_assets WHERE id = ?')
+      .get(assetId) as RawAssetRow;
+    res.json({ asset: mapAssetRow(updated) });
+  },
+);
+
+app.delete(
+  '/api/assets/:id',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const assetId = Number(req.params.id);
+    if (!Number.isInteger(assetId) || assetId <= 0) {
+      res.status(400).json({ error: 'ID de ativo inválido.' });
+      return;
+    }
+    const info = db.prepare('DELETE FROM network_assets WHERE id = ?').run(assetId);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Ativo de rede não encontrado.' });
+      return;
+    }
+    clearAssetRuntime(assetId);
+    res.json({ deleted: true });
+  },
+);
+
+// ---------- MONITORING & TELEMETRY ROUTES ----------
+
+app.get('/api/monitoring/snapshot', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
+  const assets = rows.map(mapAssetRow);
+  const summary = {
+    total: assets.length,
+    online: assets.filter((a) => a.status === 'online').length,
+    alerta: assets.filter((a) => a.status === 'alerta').length,
+    offline: assets.filter((a) => a.status === 'offline').length,
+    servidores: assets.filter((a) => a.asset_type === 'servidor').length,
+    switches: assets.filter((a) => a.asset_type === 'switch').length,
+    perifericos: assets.filter((a) => a.asset_type === 'periferico').length,
+  };
+
+  res.json({
+    assets,
+    activeAlerts: getActiveScreenAlerts(),
+    engineRunning: isEngineRunning(),
+    serverTime: new Date().toISOString(),
+    summary,
+  });
+});
+
+app.get('/api/monitoring/assets/:id/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const assetId = Number(req.params.id);
+  if (!Number.isInteger(assetId) || assetId <= 0) {
+    res.status(400).json({ error: 'ID de ativo inválido.' });
+    return;
+  }
+  const row = db.prepare('SELECT * FROM network_assets WHERE id = ?').get(assetId) as
+    | RawAssetRow
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Ativo não encontrado.' });
+    return;
+  }
+  const logs = db
+    .prepare('SELECT * FROM incident_logs WHERE asset_id = ? ORDER BY id DESC LIMIT 25')
+    .all(assetId) as RawIncidentRow[];
+
+  res.json({
+    asset: mapAssetRow(row),
+    history: getAssetHistory(assetId),
+    logs: logs.map(mapIncidentRow),
+  });
+});
+
+app.post(
+  '/api/monitoring/engine',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const running = Boolean(req.body?.running);
+    res.json({ engineRunning: setEngineRunning(running) });
+  },
+);
+
+app.post(
+  '/api/assets/:id/ping',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const assetId = Number(req.params.id);
+    if (!Number.isInteger(assetId) || assetId <= 0) {
+      res.status(400).json({ error: 'ID de ativo inválido.' });
+      return;
+    }
+    const updated = await triggerManualPing(assetId);
+    if (!updated) {
+      res.status(404).json({ error: 'Ativo não encontrado.' });
+      return;
+    }
+    res.json({ asset: updated });
+  },
+);
+
+app.post(
+  '/api/assets/:id/simulate-fault',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const assetId = Number(req.params.id);
+    if (!Number.isInteger(assetId) || assetId <= 0) {
+      res.status(400).json({ error: 'ID de ativo inválido.' });
+      return;
+    }
+    const forceOffline = Boolean(req.body?.offline);
+    const updated = await toggleSimulatedFault(assetId, forceOffline);
+    if (!updated) {
+      res.status(404).json({ error: 'Ativo não encontrado.' });
+      return;
+    }
+    res.json({ asset: updated });
+  },
+);
+
+app.delete(
+  '/api/monitoring/alerts/:assetId',
+  requireAuth,
+  (req: AuthenticatedRequest, res: Response) => {
+    const assetId = Number(req.params.assetId);
+    if (Number.isInteger(assetId) && assetId > 0) {
+      dismissScreenAlert(assetId);
+    }
+    res.json({ dismissed: true });
+  },
+);
+
+// ---------- LOGS, EMAIL OUTBOX & PYTHON EXPORT ----------
+
+app.get('/api/logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const assetType = String(req.query.assetType ?? 'todos');
+  const eventType = String(req.query.eventType ?? 'todos');
+
+  const conditions: string[] = [];
+  const params: Array<string> = [];
+
+  if (['servidor', 'switch', 'periferico'].includes(assetType)) {
+    conditions.push('asset_type = ?');
+    params.push(assetType);
+  }
+  if (['ping_loss', 'recovery', 'threshold_alert', 'manual_test'].includes(eventType)) {
+    conditions.push('event_type = ?');
+    params.push(eventType);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT * FROM incident_logs ${whereClause} ORDER BY id DESC LIMIT 200`)
+    .all(...params) as RawIncidentRow[];
+
+  res.json({ logs: rows.map(mapIncidentRow) });
+});
+
+app.get(
+  '/api/emails',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const includeRecovery = req.authUser?.role === 'admin';
+    res.json({
+      emails: listAllEmailOutbox(includeRecovery),
+      smtpConfigured: isSmtpConfigured(),
+    });
+  },
+);
+
+app.get('/api/export/python-agent', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
+  const script = buildPythonLocalScript(rows.map(mapAssetRow));
+  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="netpulse_local.py"');
+  res.send(script);
+});
+
+// ---------- VITE / STATIC FRONTEND ----------
+
+async function startServer(): Promise<void> {
+  const PORT = 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build dist/index.html não encontrado.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`NetPulse Local rodando em http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

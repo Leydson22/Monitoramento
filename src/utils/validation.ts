@@ -1,0 +1,266 @@
+import type {
+  AlertMode,
+  AssetStatus,
+  AssetType,
+  UserRole,
+} from '../types/models';
+
+export const VALID_ROLES: readonly UserRole[] = ['admin', 'operador', 'monitoramento'];
+export const VALID_ASSET_TYPES: readonly AssetType[] = ['servidor', 'switch', 'periferico'];
+export const VALID_ALERT_MODES: readonly AlertMode[] = ['tela', 'email', 'ambos'];
+
+export function roleLabel(role: UserRole): string {
+  switch (role) {
+    case 'admin':
+      return 'Administração';
+    case 'operador':
+      return 'Operação';
+    case 'monitoramento':
+      return 'Monitoramento';
+  }
+}
+
+export function assetTypeLabel(type: AssetType): string {
+  switch (type) {
+    case 'servidor':
+      return 'Servidor';
+    case 'switch':
+      return 'Switch';
+    case 'periferico':
+      return 'Periférico (Somente Ping)';
+  }
+}
+
+export function alertModeLabel(mode: AlertMode): string {
+  switch (mode) {
+    case 'tela':
+      return 'Somente na Tela';
+    case 'email':
+      return 'Envio de E-mail';
+    case 'ambos':
+      return 'Tela e E-mail';
+  }
+}
+
+export interface AssetStatusDisplay {
+  tone: 'green' | 'yellow' | 'red';
+  label: string;
+  description: string;
+}
+
+export function getAssetStatusDisplay(status: AssetStatus): AssetStatusDisplay {
+  switch (status) {
+    case 'online':
+      return {
+        tone: 'green',
+        label: 'OK',
+        description: 'OK — Ativo respondendo normalmente',
+      };
+    case 'alerta':
+      return {
+        tone: 'yellow',
+        label: 'Latência alta',
+        description: 'Latência alta ou alerta de telemetria',
+      };
+    case 'offline':
+      return {
+        tone: 'red',
+        label: 'Sem ping e sem acesso',
+        description: 'Sem ping e sem acesso',
+      };
+  }
+}
+
+export function statusLabel(status: AssetStatus): string {
+  return getAssetStatusDisplay(status).label;
+}
+
+export function canManageUsers(role: UserRole): boolean {
+  return role === 'admin';
+}
+
+export function canManageAssets(role: UserRole): boolean {
+  return role === 'admin' || role === 'operador';
+}
+
+export function canViewEmailOutbox(role: UserRole): boolean {
+  return role === 'admin' || role === 'operador';
+}
+
+export function isValidLoginId(loginId: string): boolean {
+  return /^[a-zA-Z0-9._-]{3,32}$/.test(loginId.trim());
+}
+
+export function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+}
+
+export function isValidIpOrHost(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 120) return false;
+  // IPv4 strict check
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(trimmed);
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every((octet) => {
+      const n = Number(octet);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  // Hostname RFC-1123 check (no shell metacharacters, spaces, slashes)
+  return /^(?=.{1,120}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(
+    trimmed,
+  );
+}
+
+export interface UserFormPayload {
+  login_id: string;
+  full_name: string;
+  email: string;
+  department: string;
+  role: string;
+  password?: string;
+}
+
+export function validateUserInput(
+  payload: UserFormPayload,
+  requirePassword: boolean,
+): string | null {
+  if (!isValidLoginId(payload.login_id || '')) {
+    return 'ID de login inválido. Use de 3 a 32 caracteres (letras, números, ponto, hífen ou underline).';
+  }
+  if (!payload.full_name || payload.full_name.trim().length < 3) {
+    return 'Informe o nome completo (mínimo 3 caracteres).';
+  }
+  if (!isValidEmail(payload.email || '')) {
+    return 'Informe um endereço de e-mail válido.';
+  }
+  if (!payload.department || payload.department.trim().length < 2) {
+    return 'Informe o setor do usuário.';
+  }
+  if (!VALID_ROLES.includes(payload.role as UserRole)) {
+    return 'Selecione um nível de acesso válido (Administração, Operação ou Monitoramento).';
+  }
+  if (requirePassword) {
+    if (!payload.password || payload.password.length < 6) {
+      return 'A senha inicial deve ter no mínimo 6 caracteres.';
+    }
+  } else if (payload.password && payload.password.length > 0 && payload.password.length < 6) {
+    return 'A nova senha deve ter no mínimo 6 caracteres.';
+  }
+  return null;
+}
+
+export interface AssetFormPayload {
+  name: string;
+  asset_type: string;
+  ip_address: string;
+  location: string;
+  alert_mode: string;
+  alert_email?: string;
+  check_interval_sec?: number;
+  cpu_threshold?: number;
+  temp_threshold?: number;
+  ping_threshold_ms?: number;
+}
+
+export function validateAssetInput(payload: AssetFormPayload): string | null {
+  if (!payload.name || payload.name.trim().length < 2) {
+    return 'Informe o nome do ativo de rede (mínimo 2 caracteres).';
+  }
+  if (!VALID_ASSET_TYPES.includes(payload.asset_type as AssetType)) {
+    return 'Tipo de ativo inválido. Escolha Servidor, Switch ou Periférico.';
+  }
+  if (!isValidIpOrHost(payload.ip_address || '')) {
+    return 'Endereço IP ou hostname inválido (ex.: 192.168.1.10 ou srv-erp.local).';
+  }
+  if (!payload.location || payload.location.trim().length < 2) {
+    return 'Informe a localização ou setor do equipamento.';
+  }
+  if (!VALID_ALERT_MODES.includes(payload.alert_mode as AlertMode)) {
+    return 'Selecione um tipo de alerta válido (Somente na Tela, Envio de E-mail ou Tela e E-mail).';
+  }
+  if (
+    (payload.alert_mode === 'email' || payload.alert_mode === 'ambos') &&
+    !isValidEmail(payload.alert_email || '')
+  ) {
+    return 'Informe um e-mail de destino válido para alertas por e-mail.';
+  }
+  const interval = Number(payload.check_interval_sec ?? 5);
+  if (!Number.isFinite(interval) || interval < 3 || interval > 300) {
+    return 'Intervalo de verificação deve estar entre 3 e 300 segundos.';
+  }
+  return null;
+}
+
+export function evaluateAssetStatus(params: {
+  assetType: AssetType;
+  pingOk: boolean;
+  pingMs: number | null;
+  cpuUsage: number | null;
+  tempC: number | null;
+  cpuThreshold: number;
+  tempThreshold: number;
+  pingThresholdMs: number;
+}): { status: AssetStatus; alertReason: string | null } {
+  if (!params.pingOk || params.pingMs === null) {
+    return {
+      status: 'offline',
+      alertReason: 'Perda total de resposta ICMP (ping sem retorno).',
+    };
+  }
+
+  if (params.assetType === 'periferico') {
+    if (params.pingMs > params.pingThresholdMs) {
+      return {
+        status: 'alerta',
+        alertReason: `Latência de ping elevada (${params.pingMs.toFixed(1)} ms > ${params.pingThresholdMs} ms).`,
+      };
+    }
+    return { status: 'online', alertReason: null };
+  }
+
+  const reasons: string[] = [];
+  if (params.cpuUsage !== null && params.cpuUsage >= params.cpuThreshold) {
+    reasons.push(`CPU em ${params.cpuUsage.toFixed(0)}% (limite ${params.cpuThreshold}%)`);
+  }
+  if (params.tempC !== null && params.tempC >= params.tempThreshold) {
+    reasons.push(`Temperatura em ${params.tempC.toFixed(1)}°C (limite ${params.tempThreshold}°C)`);
+  }
+  if (params.pingMs > params.pingThresholdMs) {
+    reasons.push(`Ping em ${params.pingMs.toFixed(1)} ms (limite ${params.pingThresholdMs} ms)`);
+  }
+
+  if (reasons.length > 0) {
+    return {
+      status: 'alerta',
+      alertReason: reasons.join(' · '),
+    };
+  }
+
+  return { status: 'online', alertReason: null };
+}
+
+export function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return 'Em andamento';
+  }
+  if (seconds < 60) {
+    return `${Math.round(seconds)}s`;
+  }
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  if (mins < 60) {
+    return `${mins}m ${secs}s`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${remMins}m`;
+}
+
+export function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) return '""';
+  const raw = String(value);
+  // Mitigate spreadsheet formula injection when exporting CSV
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}

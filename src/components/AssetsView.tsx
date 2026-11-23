@@ -1,0 +1,645 @@
+import React, { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Pencil,
+  Plus,
+  Search,
+  Server,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { AlertMode, AssetType, NetworkAsset } from '../types/models';
+import { api } from '../services/api';
+import {
+  alertModeLabel,
+  assetTypeLabel,
+  validateAssetInput,
+} from '../utils/validation';
+
+interface AssetsViewProps {
+  assets: NetworkAsset[];
+  onRefresh: () => Promise<void>;
+  createSignal: number;
+}
+
+interface AssetFormState {
+  name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  location: string;
+  alert_mode: AlertMode;
+  alert_email: string;
+  check_interval_sec: number;
+  cpu_threshold: number;
+  temp_threshold: number;
+  ping_threshold_ms: number;
+  monitoring_enabled: boolean;
+}
+
+const EMPTY_FORM: AssetFormState = {
+  name: '',
+  asset_type: 'servidor',
+  ip_address: '',
+  location: '',
+  alert_mode: 'tela',
+  alert_email: '',
+  check_interval_sec: 5,
+  cpu_threshold: 85,
+  temp_threshold: 75,
+  ping_threshold_ms: 120,
+  monitoring_enabled: true,
+};
+
+export function AssetsView({ assets, onRefresh, createSignal }: AssetsViewProps) {
+  const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'todos' | AssetType>('todos');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingAsset, setEditingAsset] = useState<NetworkAsset | null>(null);
+  const [form, setForm] = useState<AssetFormState>(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+
+  React.useEffect(() => {
+    if (createSignal > 0) {
+      openCreateModal();
+    }
+  }, [createSignal]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return assets.filter((a) => {
+      if (typeFilter !== 'todos' && a.asset_type !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.ip_address.toLowerCase().includes(q) ||
+        a.location.toLowerCase().includes(q)
+      );
+    });
+  }, [assets, search, typeFilter]);
+
+  function openCreateModal() {
+    setEditingAsset(null);
+    setForm(EMPTY_FORM);
+    setError(null);
+    setModalOpen(true);
+  }
+
+  function openEditModal(asset: NetworkAsset) {
+    setEditingAsset(asset);
+    setForm({
+      name: asset.name,
+      asset_type: asset.asset_type,
+      ip_address: asset.ip_address,
+      location: asset.location,
+      alert_mode: asset.alert_mode,
+      alert_email: asset.alert_email,
+      check_interval_sec: asset.check_interval_sec,
+      cpu_threshold: asset.cpu_threshold,
+      temp_threshold: asset.temp_threshold,
+      ping_threshold_ms: asset.ping_threshold_ms,
+      monitoring_enabled: asset.monitoring_enabled,
+    });
+    setError(null);
+    setModalOpen(true);
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const validationErr = validateAssetInput(form);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      if (editingAsset) {
+        await api.updateAsset(editingAsset.id, form);
+        setFeedback(`Ativo "${form.name.trim()}" atualizado com sucesso.`);
+      } else {
+        await api.createAsset(form);
+        setFeedback(`Ativo "${form.name.trim()}" cadastrado e adicionado ao monitoramento.`);
+      }
+      setModalOpen(false);
+      await onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar ativo de rede.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDelete(asset: NetworkAsset) {
+    setError(null);
+    try {
+      await api.deleteAsset(asset.id);
+      setConfirmDeleteId(null);
+      setFeedback(`Ativo "${asset.name}" removido do monitoramento.`);
+      await onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao remover ativo.');
+    }
+  }
+
+  const requiresEmail = form.alert_mode === 'email' || form.alert_mode === 'ambos';
+  const isPeripheral = form.asset_type === 'periferico';
+
+  return (
+    <div className="space-y-5">
+      {feedback && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 flex items-center justify-between gap-3"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{feedback}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Fechar mensagem"
+            onClick={() => setFeedback(null)}
+            className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Filter & Search Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-nowrap overflow-x-auto max-w-full items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+          {(
+            [
+              ['todos', 'Todos'],
+              ['servidor', 'Servidores'],
+              ['switch', 'Switches'],
+              ['periferico', 'Periféricos'],
+            ] as Array<['todos' | AssetType, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTypeFilter(key)}
+              className={`min-h-[36px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                typeFilter === key
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative sm:w-64">
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <label htmlFor="assets-search" className="sr-only">
+              Filtrar ativos cadastrados
+            </label>
+            <input
+              id="assets-search"
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filtrar ativo, IP ou setor..."
+              className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-lg border border-slate-300 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="min-h-[40px] px-4 py-2 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" aria-hidden="true" />
+            <span>Novo Ativo</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Assets List */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {filtered.length === 0 ? (
+          <div className="p-10 text-center">
+            <Server className="w-8 h-8 text-slate-400 mx-auto" aria-hidden="true" />
+            <h2 className="mt-3 font-display text-base font-semibold text-slate-900">
+              Nenhum ativo de rede cadastrado
+            </h2>
+            <p className="mt-1 text-sm text-slate-500">
+              Cadastre servidores, switches ou periféricos e defina o tipo de alerta em caso de falha.
+            </p>
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="mt-4 min-h-[40px] px-4 py-2 rounded-lg bg-sky-600 text-white text-sm font-medium hover:bg-sky-700 cursor-pointer"
+            >
+              Cadastrar Primeiro Ativo
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Ativo</th>
+                    <th className="py-3 px-4">Tipo</th>
+                    <th className="py-3 px-4">IP / Host</th>
+                    <th className="py-3 px-4">Localização</th>
+                    <th className="py-3 px-4">Alerta de Falha</th>
+                    <th className="py-3 px-4 text-right">Intervalo</th>
+                    <th className="py-3 px-4 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {filtered.map((asset) => (
+                    <tr key={asset.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-slate-900">{asset.name}</p>
+                        <p className="text-xs text-slate-500">
+                          {asset.monitoring_enabled ? 'Monitoramento ativo' : 'Monitoramento pausado'}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4 text-slate-700">{assetTypeLabel(asset.asset_type)}</td>
+                      <td className="py-3 px-4 font-mono text-xs text-slate-700">
+                        {asset.ip_address}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">{asset.location}</td>
+                      <td className="py-3 px-4">
+                        <p className="text-xs font-medium text-slate-800">
+                          {alertModeLabel(asset.alert_mode)}
+                        </p>
+                        {asset.alert_email && (
+                          <p className="text-xs font-mono text-slate-500">{asset.alert_email}</p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {asset.check_interval_sec}s
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        {confirmDeleteId === asset.id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(asset)}
+                              className="min-h-[34px] px-2.5 py-1 rounded-md bg-red-600 text-white text-xs font-medium hover:bg-red-700 cursor-pointer"
+                            >
+                              Confirmar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="min-h-[34px] px-2.5 py-1 rounded-md border border-slate-200 text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={`Editar ativo ${asset.name}`}
+                              onClick={() => openEditModal(asset)}
+                              className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                            >
+                              <Pencil className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Excluir ativo ${asset.name}`}
+                              onClick={() => setConfirmDeleteId(asset.id)}
+                              className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="md:hidden divide-y divide-slate-200">
+              {filtered.map((asset) => (
+                <div key={asset.id} className="p-4 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-sm text-slate-900">{asset.name}</p>
+                      <p className="text-xs text-slate-500">
+                        {assetTypeLabel(asset.asset_type)} ·{' '}
+                        <span className="font-mono text-slate-700">{asset.ip_address}</span>
+                      </p>
+                    </div>
+                    <span className="text-xs font-mono text-slate-500 tabular-nums">
+                      {asset.check_interval_sec}s
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    {asset.location} · Alerta: {alertModeLabel(asset.alert_mode)}
+                    {asset.alert_email ? ` (${asset.alert_email})` : ''}
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(asset)}
+                      className="flex-1 min-h-[40px] rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Editar
+                    </button>
+                    {confirmDeleteId === asset.id ? (
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(asset)}
+                        className="flex-1 min-h-[40px] rounded-lg bg-red-600 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Confirmar Exclusão
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(asset.id)}
+                        className="flex-1 min-h-[40px] rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50 cursor-pointer"
+                      >
+                        Excluir
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Create / Edit Asset Modal */}
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="asset-modal-title"
+        >
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setModalOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative w-full max-w-xl max-h-[92vh] overflow-y-auto bg-white rounded-xl border border-slate-200 p-6 z-10">
+            <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
+              <h2 id="asset-modal-title" className="font-display text-lg font-semibold text-slate-900">
+                {editingAsset ? `Editar Ativo — ${editingAsset.name}` : 'Cadastrar Ativo de Rede'}
+              </h2>
+              <button
+                type="button"
+                aria-label="Fechar formulário de ativo"
+                onClick={() => setModalOpen(false)}
+                className="w-9 h-9 flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {error && (
+              <div role="alert" className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
+                {error}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="asset-name" className="block text-sm font-medium text-slate-700">
+                    Nome do Ativo
+                  </label>
+                  <input
+                    id="asset-name"
+                    type="text"
+                    required
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="ex.: SRV-APP-03 ou IMP-RH-02"
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="asset-type" className="block text-sm font-medium text-slate-700">
+                    Tipo de Equipamento
+                  </label>
+                  <select
+                    id="asset-type"
+                    value={form.asset_type}
+                    onChange={(e) =>
+                      setForm({ ...form, asset_type: e.target.value as AssetType })
+                    }
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                  >
+                    <option value="servidor">Servidor (Telemetria + Ping)</option>
+                    <option value="switch">Switch (Telemetria + Ping)</option>
+                    <option value="periferico">Periférico (Somente Ping / Log no Banco)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="asset-ip" className="block text-sm font-medium text-slate-700">
+                    Endereço IP ou Hostname
+                  </label>
+                  <input
+                    id="asset-ip"
+                    type="text"
+                    required
+                    value={form.ip_address}
+                    onChange={(e) => setForm({ ...form, ip_address: e.target.value })}
+                    placeholder="ex.: 192.168.10.55"
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="asset-location" className="block text-sm font-medium text-slate-700">
+                    Localização / Setor
+                  </label>
+                  <input
+                    id="asset-location"
+                    type="text"
+                    required
+                    value={form.location}
+                    onChange={(e) => setForm({ ...form, location: e.target.value })}
+                    placeholder="ex.: Datacenter Rack B1"
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                  />
+                </div>
+              </div>
+
+              {/* Alert Type Configuration */}
+              <div className="pt-2 border-t border-slate-200 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="asset-alert-mode" className="block text-sm font-medium text-slate-700">
+                      Tipo de Alerta em Caso de Falha
+                    </label>
+                    <select
+                      id="asset-alert-mode"
+                      value={form.alert_mode}
+                      onChange={(e) =>
+                        setForm({ ...form, alert_mode: e.target.value as AlertMode })
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    >
+                      <option value="tela">Somente na Tela</option>
+                      <option value="email">Envio de E-mail</option>
+                      <option value="ambos">Tela e Envio de E-mail</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="asset-interval" className="block text-sm font-medium text-slate-700">
+                      Intervalo de Verificação (s)
+                    </label>
+                    <input
+                      id="asset-interval"
+                      type="number"
+                      min={3}
+                      max={300}
+                      value={form.check_interval_sec}
+                      onChange={(e) =>
+                        setForm({ ...form, check_interval_sec: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+                </div>
+
+                {requiresEmail && (
+                  <div>
+                    <label htmlFor="asset-alert-email" className="block text-sm font-medium text-slate-700">
+                      E-mail para Envio do Alerta de Falha
+                    </label>
+                    <input
+                      id="asset-alert-email"
+                      type="email"
+                      required
+                      value={form.alert_email}
+                      onChange={(e) => setForm({ ...form, alert_email: e.target.value })}
+                      placeholder="noc@empresa.com.br"
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Thresholds */}
+              <div className="pt-2 border-t border-slate-200">
+                <p className="text-xs font-medium text-slate-600">
+                  {isPeripheral
+                    ? 'Limiar de Latência de Ping (Periféricos gravam perdas de ping apenas no banco local)'
+                    : 'Limiares de Alerta de Telemetria'}
+                </p>
+                <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {!isPeripheral && (
+                    <>
+                      <div>
+                        <label htmlFor="asset-cpu-lim" className="block text-xs font-medium text-slate-600">
+                          CPU Máx. (%)
+                        </label>
+                        <input
+                          id="asset-cpu-lim"
+                          type="number"
+                          min={30}
+                          max={100}
+                          value={form.cpu_threshold}
+                          onChange={(e) =>
+                            setForm({ ...form, cpu_threshold: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="asset-temp-lim" className="block text-xs font-medium text-slate-600">
+                          Temp. Máx. (°C)
+                        </label>
+                        <input
+                          id="asset-temp-lim"
+                          type="number"
+                          min={40}
+                          max={105}
+                          value={form.temp_threshold}
+                          onChange={(e) =>
+                            setForm({ ...form, temp_threshold: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums"
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div>
+                    <label htmlFor="asset-ping-lim" className="block text-xs font-medium text-slate-600">
+                      Ping Máx. (ms)
+                    </label>
+                    <input
+                      id="asset-ping-lim"
+                      type="number"
+                      min={10}
+                      max={2000}
+                      value={form.ping_threshold_ms}
+                      onChange={(e) =>
+                        setForm({ ...form, ping_threshold_ms: Number(e.target.value) })
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {editingAsset && (
+                <label className="flex items-center gap-2.5 pt-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.monitoring_enabled}
+                    onChange={(e) =>
+                      setForm({ ...form, monitoring_enabled: e.target.checked })
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                  />
+                  <span>Monitoramento automático ativado para este ativo</span>
+                </label>
+              )}
+
+              <div className="pt-4 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="min-h-[40px] px-5 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? 'Salvando...' : editingAsset ? 'Salvar Alterações' : 'Cadastrar Ativo'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

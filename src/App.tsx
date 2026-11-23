@@ -1,0 +1,212 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Plus, UserPlus } from 'lucide-react';
+import type {
+  AuthSessionResponse,
+  MonitoringSnapshotResponse,
+  NetworkAsset,
+  UserRecord,
+} from './types/models';
+import { api, setApiToken } from './services/api';
+import { canManageAssets, canManageUsers } from './utils/validation';
+import { AuthScreen } from './components/AuthScreen';
+import { AppShell, type AppSection } from './components/AppShell';
+import { MonitoringView } from './components/MonitoringView';
+import { AssetDetailDrawer } from './components/AssetDetailDrawer';
+import { AssetsView } from './components/AssetsView';
+import { UsersView } from './components/UsersView';
+import { LogsView } from './components/LogsView';
+
+export default function App() {
+  const [booting, setBooting] = useState(true);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [user, setUser] = useState<UserRecord | null>(null);
+
+  const [section, setSection] = useState<AppSection>('monitoring');
+  const [snapshot, setSnapshot] = useState<MonitoringSnapshotResponse | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [selectedAssetId, setSelectedAssetId] = useState<number | null>(null);
+
+  // Trigger counters to open create modals from the contextual top bar button
+  const [assetCreateSignal, setAssetCreateSignal] = useState(0);
+  const [userCreateSignal, setUserCreateSignal] = useState(0);
+
+  const loadAuthStatus = useCallback(async () => {
+    try {
+      const status = await api.getAuthStatus();
+      setNeedsAdminSetup(status.needsAdminSetup);
+      setSmtpConfigured(status.smtpConfigured);
+    } finally {
+      setBooting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  const fetchSnapshot = useCallback(async () => {
+    try {
+      const data = await api.getMonitoringSnapshot();
+      setSnapshot(data);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.includes('Sessão')) {
+        setApiToken(null);
+        setUser(null);
+      }
+    } finally {
+      setSnapshotLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    setSnapshotLoading(true);
+    void fetchSnapshot();
+    const timer = setInterval(() => {
+      void fetchSnapshot();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [user, fetchSnapshot]);
+
+  function handleAuthenticated(session: AuthSessionResponse) {
+    setApiToken(session.token);
+    setUser(session.user);
+    setNeedsAdminSetup(false);
+    setSection('monitoring');
+  }
+
+  function handleLogout() {
+    setApiToken(null);
+    setUser(null);
+    setSnapshot(null);
+    setSelectedAssetId(null);
+    void loadAuthStatus();
+  }
+
+  function handleSelectSection(next: AppSection) {
+    if (!user) return;
+    if (next === 'users' && !canManageUsers(user.role)) return;
+    if (next === 'assets' && !canManageAssets(user.role)) return;
+    setSection(next);
+  }
+
+  if (booting) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <p className="text-sm text-slate-600">Inicializando NetPulse Local...</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthScreen
+        needsAdminSetup={needsAdminSetup}
+        smtpConfigured={smtpConfigured}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  const selectedAsset: NetworkAsset | null =
+    selectedAssetId !== null
+      ? snapshot?.assets.find((a) => a.id === selectedAssetId) ?? null
+      : null;
+
+  let primaryAction: React.ReactNode = null;
+  if (section === 'monitoring' && canManageAssets(user.role)) {
+    primaryAction = (
+      <button
+        type="button"
+        onClick={() => {
+          setSection('assets');
+          setAssetCreateSignal((n) => n + 1);
+        }}
+        className="min-h-[38px] px-3.5 py-2 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+      >
+        <Plus className="w-4 h-4" aria-hidden="true" />
+        <span>Novo Ativo</span>
+      </button>
+    );
+  } else if (section === 'assets' && canManageAssets(user.role)) {
+    primaryAction = (
+      <button
+        type="button"
+        onClick={() => setAssetCreateSignal((n) => n + 1)}
+        className="min-h-[38px] px-3.5 py-2 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+      >
+        <Plus className="w-4 h-4" aria-hidden="true" />
+        <span>Novo Ativo</span>
+      </button>
+    );
+  } else if (section === 'users' && canManageUsers(user.role)) {
+    primaryAction = (
+      <button
+        type="button"
+        onClick={() => setUserCreateSignal((n) => n + 1)}
+        className="min-h-[38px] px-3.5 py-2 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+      >
+        <UserPlus className="w-4 h-4" aria-hidden="true" />
+        <span>Novo Usuário</span>
+      </button>
+    );
+  }
+
+  return (
+    <AppShell
+      user={user}
+      activeSection={section}
+      activeAlertCount={snapshot?.activeAlerts.length ?? 0}
+      onSelectSection={handleSelectSection}
+      onLogout={handleLogout}
+      primaryAction={primaryAction}
+    >
+      {section === 'monitoring' && (
+        <MonitoringView
+          snapshot={snapshot}
+          loading={snapshotLoading}
+          userRole={user.role}
+          onRefresh={fetchSnapshot}
+          onToggleEngine={async (running) => {
+            await api.setEngineRunning(running);
+            await fetchSnapshot();
+          }}
+          onManualPing={async (assetId) => {
+            await api.triggerManualPing(assetId);
+            await fetchSnapshot();
+          }}
+          onSimulateFault={async (assetId, offline) => {
+            await api.simulateAssetFault(assetId, offline);
+            await fetchSnapshot();
+          }}
+          onDismissAlert={async (assetId) => {
+            await api.dismissAlert(assetId);
+            await fetchSnapshot();
+          }}
+          onSelectAsset={(asset) => setSelectedAssetId(asset.id)}
+          onGoToAssets={() => handleSelectSection('assets')}
+        />
+      )}
+
+      {section === 'assets' && canManageAssets(user.role) && (
+        <AssetsView
+          assets={snapshot?.assets ?? []}
+          onRefresh={fetchSnapshot}
+          createSignal={assetCreateSignal}
+        />
+      )}
+
+      {section === 'users' && canManageUsers(user.role) && (
+        <UsersView currentUserId={user.id} createSignal={userCreateSignal} />
+      )}
+
+      {section === 'logs' && <LogsView userRole={user.role} />}
+
+      <AssetDetailDrawer
+        asset={selectedAsset}
+        onClose={() => setSelectedAssetId(null)}
+      />
+    </AppShell>
+  );
+}

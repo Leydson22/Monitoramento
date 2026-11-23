@@ -1,0 +1,442 @@
+import Database from 'better-sqlite3';
+import fs from 'fs';
+import path from 'path';
+import type {
+  AlertMode,
+  AssetStatus,
+  AssetType,
+  EmailOutboxItem,
+  IncidentLog,
+  NetworkAsset,
+  UserRecord,
+  UserRole,
+} from '../types/models';
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.join(DATA_DIR, 'netpulse.db');
+
+export const db = new Database(DB_PATH);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      login_id TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      full_name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      department TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'operador', 'monitoramento')),
+      password_hash TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS password_resets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      code_salt TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS network_assets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      asset_type TEXT NOT NULL CHECK(asset_type IN ('servidor', 'switch', 'periferico')),
+      ip_address TEXT NOT NULL,
+      location TEXT NOT NULL,
+      alert_mode TEXT NOT NULL CHECK(alert_mode IN ('tela', 'email', 'ambos')),
+      alert_email TEXT NOT NULL DEFAULT '',
+      check_interval_sec INTEGER NOT NULL DEFAULT 5,
+      cpu_threshold INTEGER NOT NULL DEFAULT 85,
+      temp_threshold INTEGER NOT NULL DEFAULT 75,
+      ping_threshold_ms INTEGER NOT NULL DEFAULT 120,
+      monitoring_enabled INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'online' CHECK(status IN ('online', 'alerta', 'offline')),
+      last_ping_ms REAL,
+      cpu_usage REAL,
+      memory_usage REAL,
+      temperature_c REAL,
+      network_rx_mbps REAL,
+      network_tx_mbps REAL,
+      packet_loss_pct REAL NOT NULL DEFAULT 0,
+      downtime_started_at TEXT,
+      last_checked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS incident_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      asset_id INTEGER NOT NULL,
+      asset_name TEXT NOT NULL,
+      asset_type TEXT NOT NULL CHECK(asset_type IN ('servidor', 'switch', 'periferico')),
+      ip_address TEXT NOT NULL,
+      event_type TEXT NOT NULL CHECK(event_type IN ('ping_loss', 'recovery', 'threshold_alert', 'manual_test')),
+      severity TEXT NOT NULL CHECK(severity IN ('critico', 'alerta', 'info')),
+      lost_at TEXT NOT NULL,
+      recovered_at TEXT,
+      duration_sec INTEGER,
+      alert_channel TEXT NOT NULL CHECK(alert_channel IN ('tela', 'email', 'ambos')),
+      email_sent INTEGER NOT NULL DEFAULT 0,
+      details TEXT NOT NULL,
+      FOREIGN KEY (asset_id) REFERENCES network_assets(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS email_outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body TEXT NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('alerta_ativo', 'recuperacao_senha')),
+      delivery_status TEXT NOT NULL CHECK(delivery_status IN ('enviado_smtp', 'caixa_local')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  seedInitialAssetsIfEmpty();
+}
+
+function seedInitialAssetsIfEmpty(): void {
+  const row = db.prepare('SELECT COUNT(*) as count FROM network_assets').get() as { count: number };
+  if (row.count > 0) return;
+
+  const nowIso = new Date().toISOString();
+  const insertAsset = db.prepare(`
+    INSERT INTO network_assets (
+      name, asset_type, ip_address, location, alert_mode, alert_email,
+      check_interval_sec, cpu_threshold, temp_threshold, ping_threshold_ms,
+      monitoring_enabled, status, last_ping_ms, cpu_usage, memory_usage,
+      temperature_c, network_rx_mbps, network_tx_mbps, packet_loss_pct, last_checked_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?, ?, 0, ?)
+  `);
+
+  const seededAssets: Array<
+    [
+      string,
+      AssetType,
+      string,
+      string,
+      AlertMode,
+      string,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number | null,
+      number | null,
+      number | null,
+      number | null,
+      number | null,
+    ]
+  > = [
+    [
+      'SRV-ERP-PROD-01',
+      'servidor',
+      '192.168.10.10',
+      'Datacenter Rack A1',
+      'ambos',
+      'infra@empresa.local',
+      5,
+      85,
+      74,
+      80,
+      4.2,
+      41.5,
+      62.8,
+      48.4,
+      312.4,
+      198.2,
+    ],
+    [
+      'SRV-DB-SQL-02',
+      'servidor',
+      '192.168.10.12',
+      'Datacenter Rack A2',
+      'email',
+      'dba-noc@empresa.local',
+      5,
+      80,
+      72,
+      60,
+      3.1,
+      56.2,
+      74.1,
+      53.6,
+      485.0,
+      260.8,
+    ],
+    [
+      'SW-CORE-L3-01',
+      'switch',
+      '10.0.0.1',
+      'Sala de Telecom Principal',
+      'ambos',
+      'redes@empresa.local',
+      5,
+      80,
+      68,
+      50,
+      1.8,
+      24.0,
+      38.5,
+      42.1,
+      842.6,
+      790.4,
+    ],
+    [
+      'SW-ACESSO-ANDAR2',
+      'switch',
+      '10.0.2.10',
+      'Rack Setor Administrativo',
+      'tela',
+      '',
+      10,
+      85,
+      70,
+      80,
+      2.6,
+      19.4,
+      31.2,
+      39.8,
+      214.1,
+      180.5,
+    ],
+    [
+      'IMP-FINANCEIRO-01',
+      'periferico',
+      '192.168.20.41',
+      'Financeiro — 2º Andar',
+      'tela',
+      '',
+      10,
+      85,
+      75,
+      120,
+      9.4,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+    [
+      'CAM-PORTARIA-04',
+      'periferico',
+      '192.168.30.104',
+      'Portaria Principal',
+      'ambos',
+      'seguranca@empresa.local',
+      10,
+      85,
+      75,
+      120,
+      11.7,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+    [
+      'REL-PONTO-RH-01',
+      'periferico',
+      '192.168.20.88',
+      'Recepção / RH',
+      'email',
+      'suporte@empresa.local',
+      15,
+      85,
+      75,
+      150,
+      14.2,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+  ];
+
+  const ids: number[] = [];
+  for (const item of seededAssets) {
+    const info = insertAsset.run(...item, nowIso);
+    ids.push(Number(info.lastInsertRowid));
+  }
+
+  // Seed realistic historical incident & ping-loss logs in the DB
+  const insertLog = db.prepare(`
+    INSERT INTO incident_logs (
+      asset_id, asset_name, asset_type, ip_address, event_type, severity,
+      lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const ago = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+
+  insertLog.run(
+    ids[4],
+    'IMP-FINANCEIRO-01',
+    'periferico',
+    '192.168.20.41',
+    'ping_loss',
+    'critico',
+    ago(185),
+    ago(179),
+    360,
+    'tela',
+    0,
+    'Periférico sem resposta ICMP (4 pacotes perdidos). Reinício da interface de rede restabeleceu o ping.',
+  );
+
+  insertLog.run(
+    ids[5],
+    'CAM-PORTARIA-04',
+    'periferico',
+    '192.168.30.104',
+    'ping_loss',
+    'critico',
+    ago(95),
+    ago(91),
+    240,
+    'ambos',
+    1,
+    'Perda de conectividade ICMP na portaria principal. Alerta exibido na tela e enviado para seguranca@empresa.local.',
+  );
+
+  insertLog.run(
+    ids[0],
+    'SRV-ERP-PROD-01',
+    'servidor',
+    '192.168.10.10',
+    'threshold_alert',
+    'alerta',
+    ago(48),
+    ago(44),
+    240,
+    'ambos',
+    1,
+    'Pico de CPU em 89% durante rotina de fechamento fiscal. Normalizado após 4m.',
+  );
+
+  const insertEmail = db.prepare(`
+    INSERT INTO email_outbox (recipient, subject, body, category, delivery_status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+
+  insertEmail.run(
+    'seguranca@empresa.local',
+    '[NetPulse ALERTA] Perda de Ping — CAM-PORTARIA-04 (192.168.30.104)',
+    'O periférico CAM-PORTARIA-04 (IP 192.168.30.104, Portaria Principal) parou de responder ao ping. Inatividade registrada automaticamente no banco de dados local.',
+    'alerta_ativo',
+    'caixa_local',
+    ago(95),
+  );
+}
+
+export interface RawUserRow {
+  id: number;
+  login_id: string;
+  full_name: string;
+  email: string;
+  department: string;
+  role: UserRole;
+  password_hash: string;
+  active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export function mapUserRow(row: RawUserRow): UserRecord {
+  return {
+    id: row.id,
+    login_id: row.login_id,
+    full_name: row.full_name,
+    email: row.email,
+    department: row.department,
+    role: row.role,
+    active: Boolean(row.active),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export interface RawAssetRow {
+  id: number;
+  name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  location: string;
+  alert_mode: AlertMode;
+  alert_email: string;
+  check_interval_sec: number;
+  cpu_threshold: number;
+  temp_threshold: number;
+  ping_threshold_ms: number;
+  monitoring_enabled: number;
+  status: AssetStatus;
+  last_ping_ms: number | null;
+  cpu_usage: number | null;
+  memory_usage: number | null;
+  temperature_c: number | null;
+  network_rx_mbps: number | null;
+  network_tx_mbps: number | null;
+  packet_loss_pct: number;
+  downtime_started_at: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+}
+
+export function mapAssetRow(row: RawAssetRow): NetworkAsset {
+  return {
+    ...row,
+    monitoring_enabled: Boolean(row.monitoring_enabled),
+  };
+}
+
+export interface RawIncidentRow {
+  id: number;
+  asset_id: number;
+  asset_name: string;
+  asset_type: AssetType;
+  ip_address: string;
+  event_type: IncidentLog['event_type'];
+  severity: IncidentLog['severity'];
+  lost_at: string;
+  recovered_at: string | null;
+  duration_sec: number | null;
+  alert_channel: AlertMode;
+  email_sent: number;
+  details: string;
+}
+
+export function mapIncidentRow(row: RawIncidentRow): IncidentLog {
+  return {
+    ...row,
+    email_sent: Boolean(row.email_sent),
+  };
+}
+
+export function listAllEmailOutbox(includeRecovery: boolean): EmailOutboxItem[] {
+  if (includeRecovery) {
+    return db
+      .prepare('SELECT * FROM email_outbox ORDER BY id DESC LIMIT 100')
+      .all() as EmailOutboxItem[];
+  }
+  return db
+    .prepare(
+      "SELECT * FROM email_outbox WHERE category = 'alerta_ativo' ORDER BY id DESC LIMIT 100",
+    )
+    .all() as EmailOutboxItem[];
+}
