@@ -1,16 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
   Code2,
   Database,
   Download,
   Mail,
   RefreshCw,
+  RotateCcw,
   Search,
+  Send,
+  Settings2,
 } from 'lucide-react';
 import type {
   AssetType,
   EmailOutboxItem,
   IncidentLog,
+  SmtpSettingsPublic,
+  SmtpSettingsUpdatePayload,
   UserRole,
 } from '../types/models';
 import { api } from '../services/api';
@@ -33,18 +40,95 @@ const EVENT_LABELS: Record<IncidentLog['event_type'], string> = {
   manual_test: 'Teste Manual',
 };
 
+interface SmtpPreset {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  secure: boolean;
+  hint: string;
+}
+
+const SMTP_PRESETS: SmtpPreset[] = [
+  {
+    id: 'gmail',
+    label: 'Gmail',
+    host: 'smtp.gmail.com',
+    port: 587,
+    secure: false,
+    hint: 'No Gmail/Google Workspace, ative a Verificação em 2 Etapas e gere uma Senha de App de 16 dígitos em myaccount.google.com/apppasswords.',
+  },
+  {
+    id: 'outlook',
+    label: 'Outlook / 365',
+    host: 'smtp.office365.com',
+    port: 587,
+    secure: false,
+    hint: 'Use seu e-mail completo no campo Usuário e verifique se SMTP AUTH está habilitado na conta Microsoft 365.',
+  },
+  {
+    id: 'zoho',
+    label: 'Zoho Mail',
+    host: 'smtp.zoho.com',
+    port: 465,
+    secure: true,
+    hint: 'No Zoho Mail, use porta 465 com SSL/TLS ativo e o mesmo e-mail no campo Remetente.',
+  },
+  {
+    id: 'yahoo',
+    label: 'Yahoo',
+    host: 'smtp.mail.yahoo.com',
+    port: 465,
+    secure: true,
+    hint: 'No Yahoo, gere uma senha de aplicativo nas configurações de segurança da conta.',
+  },
+];
+
 export function LogsView({ userRole }: LogsViewProps) {
   const [tab, setTab] = useState<'incidents' | 'emails'>('incidents');
   const [logs, setLogs] = useState<IncidentLog[]>([]);
   const [emails, setEmails] = useState<EmailOutboxItem[]>([]);
   const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [smtpSettings, setSmtpSettings] = useState<SmtpSettingsPublic | null>(null);
   const [loading, setLoading] = useState(true);
   const [assetTypeFilter, setAssetTypeFilter] = useState<'todos' | AssetType>('todos');
   const [eventFilter, setEventFilter] = useState<string>('todos');
   const [search, setSearch] = useState('');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
 
+  // SMTP form state
+  const [smtpFormOpen, setSmtpFormOpen] = useState(false);
+  const [smtpEnabled, setSmtpEnabled] = useState(true);
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [smtpSecure, setSmtpSecure] = useState(false);
+  const [smtpUser, setSmtpUser] = useState('');
+  const [smtpPass, setSmtpPass] = useState('');
+  const [smtpFrom, setSmtpFrom] = useState('netpulse@local.lan');
+  const [smtpRejectUnauthorized, setSmtpRejectUnauthorized] = useState(true);
+  const [activePresetHint, setActivePresetHint] = useState<string | null>(null);
+  const [smtpBusy, setSmtpBusy] = useState<'save' | 'verify' | 'test' | null>(null);
+  const [smtpFeedback, setSmtpFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [testRecipient, setTestRecipient] = useState('');
+  const [resendingId, setResendingId] = useState<number | null>(null);
+
   const allowEmails = canViewEmailOutbox(userRole);
+  const isAdmin = userRole === 'admin';
+
+  function hydrateSmtpForm(settings: SmtpSettingsPublic) {
+    setSmtpSettings(settings);
+    setSmtpEnabled(settings.enabled || settings.source === 'none');
+    setSmtpHost(settings.host);
+    setSmtpPort(String(settings.port || 587));
+    setSmtpSecure(settings.secure);
+    setSmtpUser(settings.user);
+    setSmtpPass('');
+    setSmtpFrom(settings.from_email || settings.user || 'netpulse@local.lan');
+    setSmtpRejectUnauthorized(settings.reject_unauthorized);
+  }
 
   async function loadData() {
     setLoading(true);
@@ -59,6 +143,12 @@ export function LogsView({ userRole }: LogsViewProps) {
         const emailRes = await api.listEmails();
         setEmails(emailRes.emails);
         setSmtpConfigured(emailRes.smtpConfigured);
+        if (emailRes.smtpSettings) {
+          hydrateSmtpForm(emailRes.smtpSettings);
+          if (!emailRes.smtpSettings.configured && isAdmin) {
+            setSmtpFormOpen(true);
+          }
+        }
       }
     } finally {
       setLoading(false);
@@ -79,6 +169,110 @@ export function LogsView({ userRole }: LogsViewProps) {
         l.details.toLowerCase().includes(q),
     );
   }, [logs, search]);
+
+  function buildCurrentSmtpPayload(): SmtpSettingsUpdatePayload {
+    return {
+      enabled: smtpEnabled,
+      host: smtpHost.trim(),
+      port: Number(smtpPort) || 587,
+      secure: smtpSecure,
+      user: smtpUser.trim(),
+      pass: smtpPass.length > 0 ? smtpPass : undefined,
+      from_email: smtpFrom.trim() || smtpUser.trim() || 'netpulse@local.lan',
+      reject_unauthorized: smtpRejectUnauthorized,
+    };
+  }
+
+  function applyPreset(preset: SmtpPreset) {
+    setSmtpEnabled(true);
+    setSmtpHost(preset.host);
+    setSmtpPort(String(preset.port));
+    setSmtpSecure(preset.secure);
+    setActivePresetHint(preset.hint);
+    setSmtpFeedback(null);
+  }
+
+  async function handleSaveSmtp(e: React.FormEvent) {
+    e.preventDefault();
+    setSmtpBusy('save');
+    setSmtpFeedback(null);
+    try {
+      const res = await api.updateSmtpSettings(buildCurrentSmtpPayload());
+      hydrateSmtpForm(res.settings);
+      setSmtpConfigured(res.settings.configured);
+      setSmtpFeedback({ type: 'success', text: res.message });
+    } catch (err: unknown) {
+      setSmtpFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao salvar configuração SMTP.',
+      });
+    } finally {
+      setSmtpBusy(null);
+    }
+  }
+
+  async function handleVerifySmtp() {
+    setSmtpBusy('verify');
+    setSmtpFeedback(null);
+    try {
+      const res = await api.verifySmtpSettings(buildCurrentSmtpPayload());
+      setSmtpFeedback({ type: 'success', text: res.message });
+    } catch (err: unknown) {
+      setSmtpFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Falha ao conectar ao servidor SMTP.',
+      });
+    } finally {
+      setSmtpBusy(null);
+    }
+  }
+
+  async function handleSendTestEmail(e: React.FormEvent) {
+    e.preventDefault();
+    if (!testRecipient.trim()) {
+      setSmtpFeedback({
+        type: 'error',
+        text: 'Informe o e-mail de destino para receber a mensagem de teste.',
+      });
+      return;
+    }
+    setSmtpBusy('test');
+    setSmtpFeedback(null);
+    try {
+      const res = await api.sendTestEmail(
+        testRecipient.trim(),
+        isAdmin ? buildCurrentSmtpPayload() : undefined,
+      );
+      setSmtpFeedback({ type: 'success', text: res.message });
+      await loadData();
+    } catch (err: unknown) {
+      setSmtpFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Não foi possível enviar o e-mail de teste.',
+      });
+      await loadData();
+    } finally {
+      setSmtpBusy(null);
+    }
+  }
+
+  async function handleResendEmail(emailId: number) {
+    setResendingId(emailId);
+    setSmtpFeedback(null);
+    try {
+      const res = await api.resendEmail(emailId);
+      setSmtpFeedback({ type: 'success', text: res.message });
+      await loadData();
+    } catch (err: unknown) {
+      setSmtpFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Falha ao reenviar o e-mail via SMTP.',
+      });
+      await loadData();
+    } finally {
+      setResendingId(null);
+    }
+  }
 
   function handleExportCsv() {
     const headers = [
@@ -190,7 +384,7 @@ export function LogsView({ userRole }: LogsViewProps) {
           <button
             type="button"
             onClick={handleDownloadPythonAgent}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 dark:border dark:border-slate-600 text-white text-xs font-medium hover:bg-slate-800 dark:hover:bg-slate-600 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Code2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Baixar Script Python Local</span>
@@ -364,45 +558,358 @@ export function LogsView({ userRole }: LogsViewProps) {
       )}
 
       {tab === 'emails' && allowEmails && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-slate-700">
-              Registro de E-mails de Alerta e Recuperação de Senha
-            </p>
-            <p className="text-xs text-slate-500">
-              Modo de envio:{' '}
-              <strong className="text-slate-800">
-                {smtpConfigured ? 'SMTP Externo Configurado' : 'Caixa de Saída Local (SQLite)'}
-              </strong>
-            </p>
-          </div>
-
-          {emails.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              Nenhum e-mail de alerta ou recuperação foi registrado até o momento.
-            </div>
-          ) : (
-            <ul className="divide-y divide-slate-200">
-              {emails.map((item) => (
-                <li key={item.id} className="p-4 sm:p-5 space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-sm font-semibold text-slate-900">{item.subject}</p>
-                    <span className="font-mono text-xs text-slate-500 tabular-nums">
-                      {new Date(item.created_at).toLocaleString('pt-BR')}
-                    </span>
-                  </div>
+        <div className="space-y-4">
+          {/* SMTP Configuration & Live Test Card */}
+          <section
+            aria-label="Configuração de Servidor SMTP"
+            className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Settings2 className="w-4 h-4 text-slate-500" aria-hidden="true" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Envio Real de E-mails (SMTP)
+                  </h2>
                   <p className="text-xs text-slate-500">
-                    Para: <span className="font-mono text-slate-700">{item.recipient}</span> ·{' '}
-                    {item.category === 'recuperacao_senha' ? 'Recuperação de Senha' : 'Alerta de Ativo'} ·{' '}
-                    {item.delivery_status === 'enviado_smtp' ? 'Enviado via SMTP' : 'Salvo na Caixa Local'}
+                    {smtpConfigured
+                      ? `Ativo via ${smtpSettings?.host}:${smtpSettings?.port} (${smtpSettings?.source === 'env' ? 'arquivo .env' : 'banco local'})`
+                      : 'Ainda não configurado — os e-mails ficam apenas na Caixa de Saída Local'}
                   </p>
-                  <pre className="mt-2 whitespace-pre-wrap font-sans text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
-                    {item.body}
-                  </pre>
-                </li>
-              ))}
-            </ul>
-          )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
+                    smtpConfigured
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  {smtpConfigured ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                      <span>SMTP Ativo</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+                      <span>Modo Local</span>
+                    </>
+                  )}
+                </span>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setSmtpFormOpen((open) => !open)}
+                    className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {smtpFormOpen ? 'Ocultar Configuração' : 'Configurar SMTP'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {smtpFeedback && (
+              <div
+                role="alert"
+                className={`mx-4 sm:mx-5 mt-4 rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
+                  smtpFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-red-50 border-red-200 text-red-900'
+                }`}
+              >
+                {smtpFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <span className="leading-relaxed">{smtpFeedback.text}</span>
+              </div>
+            )}
+
+            {isAdmin && smtpFormOpen && (
+              <form onSubmit={handleSaveSmtp} className="p-4 sm:p-5 space-y-4">
+                {/* Quick Provider Presets */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-slate-500">Preenchimento rápido:</span>
+                  {SMTP_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPreset(preset)}
+                      className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 text-xs font-medium text-slate-700 hover:bg-sky-50 hover:border-sky-200 hover:text-sky-800 cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                {activePresetHint && (
+                  <p className="text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 leading-relaxed">
+                    {activePresetHint}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-6 gap-3.5">
+                  <div className="md:col-span-3">
+                    <label htmlFor="smtp-host" className="block text-xs font-medium text-slate-700">
+                      Servidor SMTP (Host)
+                    </label>
+                    <input
+                      id="smtp-host"
+                      type="text"
+                      value={smtpHost}
+                      onChange={(e) => setSmtpHost(e.target.value)}
+                      placeholder="smtp.gmail.com"
+                      className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-mono focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+
+                  <div className="md:col-span-1">
+                    <label htmlFor="smtp-port" className="block text-xs font-medium text-slate-700">
+                      Porta
+                    </label>
+                    <input
+                      id="smtp-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={smtpPort}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSmtpPort(val);
+                        if (val === '465') setSmtpSecure(true);
+                        if (val === '587' || val === '25') setSmtpSecure(false);
+                      }}
+                      className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-mono focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label htmlFor="smtp-from" className="block text-xs font-medium text-slate-700">
+                      E-mail Remetente (From)
+                    </label>
+                    <input
+                      id="smtp-from"
+                      type="email"
+                      value={smtpFrom}
+                      onChange={(e) => setSmtpFrom(e.target.value)}
+                      placeholder="alertas@suaempresa.com.br"
+                      className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label htmlFor="smtp-user" className="block text-xs font-medium text-slate-700">
+                      Usuário / E-mail de Autenticação
+                    </label>
+                    <input
+                      id="smtp-user"
+                      type="text"
+                      value={smtpUser}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSmtpUser(val);
+                        if (!smtpFrom || smtpFrom === 'netpulse@local.lan') {
+                          setSmtpFrom(val);
+                        }
+                      }}
+                      placeholder="seu-email@gmail.com (vazio para relay interno sem senha)"
+                      className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label htmlFor="smtp-pass" className="block text-xs font-medium text-slate-700">
+                      Senha ou Senha de App
+                    </label>
+                    <input
+                      id="smtp-pass"
+                      type="password"
+                      autoComplete="new-password"
+                      value={smtpPass}
+                      onChange={(e) => setSmtpPass(e.target.value)}
+                      placeholder={
+                        smtpSettings?.has_pass
+                          ? '•••••••••••• (salva — digite apenas para trocar)'
+                          : 'Senha SMTP ou Senha de App de 16 caracteres'
+                      }
+                      className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-700 pt-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={smtpEnabled}
+                      onChange={(e) => setSmtpEnabled(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                    />
+                    <span className="font-medium">Ativar envio real via SMTP</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={smtpSecure}
+                      onChange={(e) => setSmtpSecure(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                    />
+                    <span>Usar SSL/TLS direto (porta 465)</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!smtpRejectUnauthorized}
+                      onChange={(e) => setSmtpRejectUnauthorized(!e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                    />
+                    <span>Aceitar certificado TLS autoassinado (SMTP local)</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+                  <button
+                    type="submit"
+                    disabled={smtpBusy !== null}
+                    className="min-h-[38px] px-4 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 cursor-pointer"
+                  >
+                    {smtpBusy === 'save' ? 'Salvando...' : 'Salvar Configuração SMTP'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={smtpBusy !== null}
+                    onClick={() => void handleVerifySmtp()}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                  >
+                    {smtpBusy === 'verify' ? 'Testando conexão...' : 'Testar Conexão SMTP'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Quick Send Test Email Bar */}
+            <form
+              onSubmit={handleSendTestEmail}
+              className="px-4 sm:px-5 py-3.5 bg-slate-50/50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center gap-2.5"
+            >
+              <label htmlFor="smtp-test-recipient" className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                Enviar e-mail de teste para:
+              </label>
+              <input
+                id="smtp-test-recipient"
+                type="email"
+                value={testRecipient}
+                onChange={(e) => setTestRecipient(e.target.value)}
+                placeholder="destinatario@dominio.com"
+                className="flex-1 min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-sm focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+              />
+              <button
+                type="submit"
+                disabled={smtpBusy !== null}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-sky-600 text-white text-xs font-medium hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{smtpBusy === 'test' ? 'Enviando...' : 'Enviar Teste'}</span>
+              </button>
+            </form>
+          </section>
+
+          {/* Email Outbox History */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-700">
+                Histórico de E-mails de Alerta, Recuperação e Testes
+              </p>
+              <p className="text-xs text-slate-500">
+                Total registrado: <strong className="text-slate-800">{emails.length}</strong>
+              </p>
+            </div>
+
+            {emails.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500">
+                Nenhum e-mail de alerta ou recuperação foi registrado até o momento.
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-200">
+                {emails.map((item) => {
+                  const hasSmtpError =
+                    item.delivery_status !== 'enviado_smtp' && Boolean(item.error_message);
+                  const isSent = item.delivery_status === 'enviado_smtp';
+                  return (
+                    <li key={item.id} className="p-4 sm:p-5 space-y-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <p className="text-sm font-semibold text-slate-900">{item.subject}</p>
+                          <p className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span>
+                              Para: <span className="font-mono text-slate-700">{item.recipient}</span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {item.category === 'recuperacao_senha'
+                                ? 'Recuperação de Senha'
+                                : 'Alerta de Ativo'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                isSent
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : hasSmtpError
+                                    ? 'bg-red-50 text-red-700 border border-red-200'
+                                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              {isSent
+                                ? 'Enviado via SMTP'
+                                : hasSmtpError
+                                  ? 'Falha no SMTP'
+                                  : 'Salvo na Caixa Local'}
+                            </span>
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs text-slate-500 tabular-nums">
+                            {new Date(item.created_at).toLocaleString('pt-BR')}
+                          </span>
+                          {!isSent && smtpConfigured && (
+                            <button
+                              type="button"
+                              disabled={resendingId === item.id}
+                              onClick={() => void handleResendEmail(item.id)}
+                              className="min-h-[30px] px-2.5 py-1 rounded-md border border-sky-200 bg-sky-50 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                              <span>{resendingId === item.id ? 'Reenviando...' : 'Reenviar'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {hasSmtpError && (
+                        <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-800 leading-relaxed">
+                          <strong>Erro SMTP:</strong> {item.error_message}
+                        </div>
+                      )}
+
+                      <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
+                        {item.body}
+                      </pre>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
         </div>
       )}
     </div>

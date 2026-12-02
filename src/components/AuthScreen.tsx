@@ -6,16 +6,21 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Moon,
   Network,
   ShieldCheck,
+  Sun,
   UserCheck,
 } from 'lucide-react';
 import type { AuthSessionResponse } from '../types/models';
+import type { ThemeMode } from '../hooks/useTheme';
 import { api } from '../services/api';
 
 interface AuthScreenProps {
   needsAdminSetup: boolean;
   smtpConfigured: boolean;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
   onAuthenticated: (session: AuthSessionResponse) => void;
 }
 
@@ -24,8 +29,11 @@ type AuthMode = 'setup' | 'login' | 'recover_request' | 'recover_confirm';
 export function AuthScreen({
   needsAdminSetup,
   smtpConfigured,
+  theme,
+  onToggleTheme,
   onAuthenticated,
 }: AuthScreenProps) {
+  const isDark = theme === 'dark';
   const [mode, setMode] = useState<AuthMode>(needsAdminSetup ? 'setup' : 'login');
 
   // Setup Admin state
@@ -156,15 +164,32 @@ export function AuthScreen({
   return (
     <div className="min-h-screen bg-slate-50 grid grid-cols-1 lg:grid-cols-12">
       {/* Left Architectural Brand & Capabilities Column */}
-      <aside className="lg:col-span-5 bg-slate-900 text-slate-100 p-8 sm:p-12 lg:p-14 flex flex-col justify-between">
+      <aside className="lg:col-span-5 bg-slate-900 dark:bg-slate-950 dark:border-r dark:border-slate-800 text-slate-100 p-8 sm:p-12 lg:p-14 flex flex-col justify-between">
         <div>
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-sky-600 flex items-center justify-center shrink-0">
-              <Network className="w-5 h-5 text-white" aria-hidden="true" />
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-sky-600 flex items-center justify-center shrink-0">
+                <Network className="w-5 h-5 text-white" aria-hidden="true" />
+              </div>
+              <span className="font-display text-xl font-bold tracking-tight text-white">
+                NetPulse Local
+              </span>
             </div>
-            <span className="font-display text-xl font-bold tracking-tight text-white">
-              NetPulse Local
-            </span>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-pressed={isDark}
+              aria-label={isDark ? 'Alternar para tema claro' : 'Alternar para tema escuro'}
+              title={isDark ? 'Alternar para tema claro' : 'Alternar para tema escuro'}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800/80 text-xs font-medium text-slate-200 hover:bg-slate-800 inline-flex items-center gap-2 cursor-pointer"
+            >
+              {isDark ? (
+                <Moon className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+              )}
+              <span>{isDark ? 'Escuro' : 'Claro'}</span>
+            </button>
           </div>
 
           <h1 className="mt-10 font-display text-3xl sm:text-4xl font-semibold tracking-tight text-white leading-tight">

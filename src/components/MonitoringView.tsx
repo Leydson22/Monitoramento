@@ -54,6 +54,17 @@ function formatMetric(value: number | null, suffix: string): string {
   return `${value.toFixed(1)}${suffix}`;
 }
 
+function formatLastChecked(iso: string | null): string {
+  if (!iso) return 'Aguardando verificação';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 function AssetStatusIcon({
   status,
   size = 'md',
@@ -107,6 +118,7 @@ export function MonitoringView({
   const [filter, setFilter] = useState<FilterKey>('todos');
   const [search, setSearch] = useState('');
   const [busyAssetId, setBusyAssetId] = useState<number | null>(null);
+  const [checkingAll, setCheckingAll] = useState(false);
   const canOperate = canManageAssets(userRole);
 
   const filteredAssets = useMemo(() => {
@@ -146,9 +158,18 @@ export function MonitoringView({
     e.stopPropagation();
     setBusyAssetId(asset.id);
     try {
-      await onSimulateFault(asset.id, asset.status !== 'offline');
+      await onSimulateFault(asset.id, !asset.simulated_fault);
     } finally {
       setBusyAssetId(null);
+    }
+  }
+
+  async function handleCheckAll() {
+    setCheckingAll(true);
+    try {
+      await onRefresh();
+    } finally {
+      setCheckingAll(false);
     }
   }
 
@@ -329,11 +350,15 @@ export function MonitoringView({
 
             <button
               type="button"
-              onClick={() => onRefresh()}
-              className="min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              disabled={checkingAll}
+              onClick={() => void handleCheckAll()}
+              className="min-h-[40px] px-3.5 py-2 rounded-lg border border-sky-200 bg-sky-50 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
-              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Atualizar</span>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${checkingAll ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{checkingAll ? 'Verificando...' : 'Verificar Rede Agora'}</span>
             </button>
           </div>
         </div>
@@ -342,20 +367,26 @@ export function MonitoringView({
       {/* Visual Status Legend */}
       <div
         aria-label="Legenda de estados dos ativos"
-        className="flex flex-wrap items-center gap-x-5 gap-y-2 px-1 text-xs text-slate-600"
+        className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 px-1 text-xs text-slate-600"
       >
-        <span className="font-medium text-slate-500">Estados:</span>
-        <span className="inline-flex items-center gap-1.5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-          <span className="font-medium text-slate-800">OK</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
-          <span className="font-medium text-slate-800">Latência alta</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <WifiOff className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
-          <span className="font-medium text-slate-800">Sem ping e sem acesso</span>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <span className="font-medium text-slate-500">Estados:</span>
+          <span className="inline-flex items-center gap-1.5">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-slate-800">OK (Conectado)</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-slate-800">Latência alta</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <WifiOff className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-slate-800">Sem ping e sem acesso</span>
+          </span>
+        </div>
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium">
+          <Radio className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+          <span>Ping real na rede (ICMP)</span>
         </span>
       </div>
 
@@ -511,13 +542,26 @@ export function MonitoringView({
 
                   {/* Footer Metadata & Actions */}
                   <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-slate-500 flex items-center gap-1.5">
-                      {asset.alert_mode === 'email' ? (
-                        <Mail className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                      ) : (
-                        <Monitor className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                    <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1.5">
+                        {asset.alert_mode === 'email' ? (
+                          <Mail className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        ) : (
+                          <Monitor className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        )}
+                        <span>Alerta: {alertModeLabel(asset.alert_mode)}</span>
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500">
+                        Verificado: {formatLastChecked(asset.last_checked_at)}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500">
+                        Perda: {asset.packet_loss_pct}%
+                      </span>
+                      {asset.simulated_fault && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                          Falha simulada
+                        </span>
                       )}
-                      <span>Alerta: {alertModeLabel(asset.alert_mode)}</span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -535,25 +579,25 @@ export function MonitoringView({
                         aria-label={`Testar ping em ${asset.name}`}
                         className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                       >
-                        Testar Ping
+                        {isBusy ? 'Testando...' : 'Testar Ping'}
                       </button>
-                      {canOperate && (
+                      {canOperate && (asset.simulated_fault || !isOffline) && (
                         <button
                           type="button"
                           disabled={isBusy}
                           onClick={(e) => handleToggleFault(e, asset)}
                           aria-label={
-                            isOffline
-                              ? `Restaurar conexão de ${asset.name}`
+                            asset.simulated_fault
+                              ? `Encerrar falha simulada de ${asset.name}`
                               : `Simular perda de ping em ${asset.name}`
                           }
                           className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50 cursor-pointer whitespace-nowrap ${
-                            isOffline
+                            asset.simulated_fault
                               ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                               : 'border border-red-200 text-red-700 hover:bg-red-50'
                           }`}
                         >
-                          {isOffline ? 'Restaurar Ping' : 'Simular Falha'}
+                          {asset.simulated_fault ? 'Encerrar Simulação' : 'Simular Falha'}
                         </button>
                       )}
                     </div>
@@ -588,7 +632,7 @@ export function MonitoringView({
                     <th className="py-3 px-4">Localização</th>
                     <th className="py-3 px-4">Alerta</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Tempo de Ping</th>
+                    <th className="py-3 px-4 text-right">Ping / Verificado</th>
                     <th className="py-3 px-4 text-right">Ações</th>
                   </tr>
                 </thead>
@@ -620,22 +664,34 @@ export function MonitoringView({
                           {alertModeLabel(asset.alert_mode)}
                         </td>
                         <td className="py-3 px-4">
-                          <span
-                            className={`text-xs font-semibold whitespace-nowrap ${
-                              isOffline
-                                ? 'text-red-600'
-                                : isWarn
-                                  ? 'text-amber-700'
-                                  : 'text-emerald-700'
-                            }`}
-                          >
-                            {statusLabel(asset.status)}
-                          </span>
+                          <div className="flex flex-col items-start gap-0.5">
+                            <span
+                              className={`text-xs font-semibold whitespace-nowrap ${
+                                isOffline
+                                  ? 'text-red-600'
+                                  : isWarn
+                                    ? 'text-amber-700'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {statusLabel(asset.status)}
+                            </span>
+                            {asset.simulated_fault && (
+                              <span className="text-[11px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                                Falha simulada
+                              </span>
+                            )}
+                          </div>
                         </td>
-                        <td className="py-3 px-4 text-right font-mono text-xs font-medium tabular-nums">
-                          {asset.last_ping_ms !== null
-                            ? `${asset.last_ping_ms.toFixed(1)} ms`
-                            : 'Sem resposta'}
+                        <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">
+                          <div className="font-medium text-slate-800">
+                            {asset.last_ping_ms !== null
+                              ? `${asset.last_ping_ms.toFixed(1)} ms`
+                              : 'Sem resposta'}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {formatLastChecked(asset.last_checked_at)}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-2">
@@ -644,27 +700,27 @@ export function MonitoringView({
                               disabled={isBusy}
                               onClick={(e) => handlePing(e, asset.id)}
                               aria-label={`Testar ping em ${asset.name}`}
-                              className="min-h-[34px] px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+                              className="min-h-[34px] px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                             >
-                              Ping
+                              {isBusy ? 'Testando...' : 'Ping'}
                             </button>
-                            {canOperate && (
+                            {canOperate && (asset.simulated_fault || !isOffline) && (
                               <button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={(e) => handleToggleFault(e, asset)}
                                 aria-label={
-                                  isOffline
-                                    ? `Restaurar conexão de ${asset.name}`
+                                  asset.simulated_fault
+                                    ? `Encerrar falha simulada de ${asset.name}`
                                     : `Simular perda de ping em ${asset.name}`
                                 }
-                                className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                                  isOffline
+                                className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium disabled:opacity-50 cursor-pointer whitespace-nowrap ${
+                                  asset.simulated_fault
                                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                                     : 'border border-red-200 text-red-700 hover:bg-red-50'
                                 }`}
                               >
-                                {isOffline ? 'Restaurar' : 'Simular Queda'}
+                                {asset.simulated_fault ? 'Encerrar Simulação' : 'Simular Queda'}
                               </button>
                             )}
                           </div>
@@ -713,12 +769,13 @@ export function MonitoringView({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between text-xs text-slate-600">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                       <span>Alerta: {alertModeLabel(asset.alert_mode)}</span>
                       <span className="font-mono font-medium tabular-nums">
                         {asset.last_ping_ms !== null
                           ? `${asset.last_ping_ms.toFixed(1)} ms`
-                          : 'Sem resposta'}
+                          : 'Sem resposta'}{' '}
+                        · {formatLastChecked(asset.last_checked_at)}
                       </span>
                     </div>
 
@@ -727,22 +784,22 @@ export function MonitoringView({
                         type="button"
                         disabled={isBusy}
                         onClick={(e) => handlePing(e, asset.id)}
-                        className="flex-1 min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        className="flex-1 min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                       >
-                        Testar Ping
+                        {isBusy ? 'Testando...' : 'Testar Ping'}
                       </button>
-                      {canOperate && (
+                      {canOperate && (asset.simulated_fault || !isOffline) && (
                         <button
                           type="button"
                           disabled={isBusy}
                           onClick={(e) => handleToggleFault(e, asset)}
-                          className={`flex-1 min-h-[40px] px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
-                            isOffline
+                          className={`flex-1 min-h-[40px] px-3 py-2 rounded-lg text-xs font-medium disabled:opacity-50 cursor-pointer ${
+                            asset.simulated_fault
                               ? 'bg-emerald-600 text-white'
                               : 'border border-red-200 text-red-700'
                           }`}
                         >
-                          {isOffline ? 'Restaurar Ping' : 'Simular Queda'}
+                          {asset.simulated_fault ? 'Encerrar Simulação' : 'Simular Queda'}
                         </button>
                       )}
                     </div>

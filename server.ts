@@ -26,13 +26,24 @@ import {
   type RawUserRow,
 } from './src/server/db';
 import {
+  getPublicSmtpSettings,
+  retryOutboxEmail,
+  sendTestEmail,
+  updateSmtpSettings,
+  validateSmtpPayload,
+  verifySmtpConnection,
+} from './src/server/emailService';
+import {
   clearAssetRuntime,
   dismissScreenAlert,
   dispatchEmailNotification,
+  enrichAssetWithRuntime,
   getActiveScreenAlerts,
   getAssetHistory,
   isEngineRunning,
   isSmtpConfigured,
+  probeAllAssetsNow,
+  probeAssetImmediate,
   setEngineRunning,
   startMonitoringEngine,
   toggleSimulatedFault,
@@ -587,7 +598,7 @@ app.post(
   '/api/assets',
   requireAuth,
   requireRoles('admin', 'operador'),
-  (req: AuthenticatedRequest, res: Response) => {
+  async (req: AuthenticatedRequest, res: Response) => {
     const body = req.body ?? {};
     const err = validateAssetInput({
       name: String(body.name ?? ''),
@@ -607,8 +618,6 @@ app.post(
     }
 
     const assetType = String(body.asset_type);
-    const isPeripheral = assetType === 'periferico';
-    const nowIso = new Date().toISOString();
 
     const info = db
       .prepare(
@@ -617,7 +626,7 @@ app.post(
            check_interval_sec, cpu_threshold, temp_threshold, ping_threshold_ms,
            monitoring_enabled, status, last_ping_ms, cpu_usage, memory_usage,
            temperature_c, network_rx_mbps, network_tx_mbps, packet_loss_pct, last_checked_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?, ?, 0, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'offline', NULL, NULL, NULL, NULL, NULL, NULL, 100, NULL)`,
       )
       .run(
         String(body.name).trim(),
@@ -630,19 +639,19 @@ app.post(
         Math.min(100, Math.max(30, Math.round(Number(body.cpu_threshold ?? 85)))),
         Math.min(105, Math.max(40, Math.round(Number(body.temp_threshold ?? 75)))),
         Math.min(2000, Math.max(10, Math.round(Number(body.ping_threshold_ms ?? 120)))),
-        isPeripheral ? 10.5 : 3.4,
-        isPeripheral ? null : 28.0,
-        isPeripheral ? null : 46.0,
-        isPeripheral ? null : 43.0,
-        isPeripheral ? null : 180.0,
-        isPeripheral ? null : 120.0,
-        nowIso,
       );
+
+    const newId = Number(info.lastInsertRowid);
+    const probed = await probeAssetImmediate(newId, { suppressAlerts: true });
+    if (probed) {
+      res.status(201).json({ asset: probed });
+      return;
+    }
 
     const created = db
       .prepare('SELECT * FROM network_assets WHERE id = ?')
-      .get(Number(info.lastInsertRowid)) as RawAssetRow;
-    res.status(201).json({ asset: mapAssetRow(created) });
+      .get(newId) as RawAssetRow;
+    res.status(201).json({ asset: enrichAssetWithRuntime(mapAssetRow(created)) });
   },
 );
 
@@ -650,7 +659,7 @@ app.put(
   '/api/assets/:id',
   requireAuth,
   requireRoles('admin', 'operador'),
-  (req: AuthenticatedRequest, res: Response) => {
+  async (req: AuthenticatedRequest, res: Response) => {
     const assetId = Number(req.params.id);
     if (!Number.isInteger(assetId) || assetId <= 0) {
       res.status(400).json({ error: 'ID de ativo inválido.' });
@@ -692,17 +701,18 @@ app.put(
         : existing.monitoring_enabled;
 
     const isPeripheral = merged.asset_type === 'periferico';
+    const ipChanged = merged.ip_address.trim() !== existing.ip_address.trim();
 
     db.prepare(
       `UPDATE network_assets
        SET name = ?, asset_type = ?, ip_address = ?, location = ?, alert_mode = ?,
            alert_email = ?, check_interval_sec = ?, cpu_threshold = ?, temp_threshold = ?,
            ping_threshold_ms = ?, monitoring_enabled = ?,
-           cpu_usage = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(cpu_usage, 30.0) END,
-           memory_usage = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(memory_usage, 45.0) END,
-           temperature_c = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(temperature_c, 42.0) END,
-           network_rx_mbps = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(network_rx_mbps, 180.0) END,
-           network_tx_mbps = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(network_tx_mbps, 120.0) END
+           cpu_usage = CASE WHEN ? = 1 THEN NULL ELSE cpu_usage END,
+           memory_usage = CASE WHEN ? = 1 THEN NULL ELSE memory_usage END,
+           temperature_c = CASE WHEN ? = 1 THEN NULL ELSE temperature_c END,
+           network_rx_mbps = CASE WHEN ? = 1 THEN NULL ELSE network_rx_mbps END,
+           network_tx_mbps = CASE WHEN ? = 1 THEN NULL ELSE network_tx_mbps END
        WHERE id = ?`,
     ).run(
       merged.name.trim(),
@@ -724,10 +734,19 @@ app.put(
       assetId,
     );
 
+    if (ipChanged) {
+      clearAssetRuntime(assetId);
+      const probed = await probeAssetImmediate(assetId, { suppressAlerts: true });
+      if (probed) {
+        res.json({ asset: probed });
+        return;
+      }
+    }
+
     const updated = db
       .prepare('SELECT * FROM network_assets WHERE id = ?')
       .get(assetId) as RawAssetRow;
-    res.json({ asset: mapAssetRow(updated) });
+    res.json({ asset: enrichAssetWithRuntime(mapAssetRow(updated)) });
   },
 );
 
@@ -753,9 +772,9 @@ app.delete(
 
 // ---------- MONITORING & TELEMETRY ROUTES ----------
 
-app.get('/api/monitoring/snapshot', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+function buildMonitoringSnapshot() {
   const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
-  const assets = rows.map(mapAssetRow);
+  const assets = rows.map((r) => enrichAssetWithRuntime(mapAssetRow(r)));
   const summary = {
     total: assets.length,
     online: assets.filter((a) => a.status === 'online').length,
@@ -766,14 +785,27 @@ app.get('/api/monitoring/snapshot', requireAuth, (_req: AuthenticatedRequest, re
     perifericos: assets.filter((a) => a.asset_type === 'periferico').length,
   };
 
-  res.json({
+  return {
     assets,
     activeAlerts: getActiveScreenAlerts(),
     engineRunning: isEngineRunning(),
     serverTime: new Date().toISOString(),
     summary,
-  });
+  };
+}
+
+app.get('/api/monitoring/snapshot', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  res.json(buildMonitoringSnapshot());
 });
+
+app.post(
+  '/api/monitoring/check-all',
+  requireAuth,
+  async (_req: AuthenticatedRequest, res: Response) => {
+    await probeAllAssetsNow();
+    res.json(buildMonitoringSnapshot());
+  },
+);
 
 app.get('/api/monitoring/assets/:id/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const assetId = Number(req.params.id);
@@ -793,7 +825,7 @@ app.get('/api/monitoring/assets/:id/history', requireAuth, (req: AuthenticatedRe
     .all(assetId) as RawIncidentRow[];
 
   res.json({
-    asset: mapAssetRow(row),
+    asset: enrichAssetWithRuntime(mapAssetRow(row)),
     history: getAssetHistory(assetId),
     logs: logs.map(mapIncidentRow),
   });
@@ -894,6 +926,168 @@ app.get(
     res.json({
       emails: listAllEmailOutbox(includeRecovery),
       smtpConfigured: isSmtpConfigured(),
+      smtpSettings: getPublicSmtpSettings(),
+    });
+  },
+);
+
+app.post(
+  '/api/emails/:id/resend',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const emailId = Number(req.params.id);
+    if (!Number.isInteger(emailId) || emailId <= 0) {
+      res.status(400).json({ error: 'ID de e-mail inválido.' });
+      return;
+    }
+    const result = await retryOutboxEmail(emailId);
+    if (!result.item) {
+      res.status(404).json({ error: result.error ?? 'E-mail não encontrado.' });
+      return;
+    }
+    if (!result.ok) {
+      res.status(502).json({
+        ok: false,
+        item: result.item,
+        error: result.error ?? 'Falha ao reenviar e-mail via SMTP.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      item: result.item,
+      message: 'E-mail reenviado com sucesso via SMTP.',
+    });
+  },
+);
+
+app.get(
+  '/api/settings/smtp',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ settings: getPublicSmtpSettings() });
+  },
+);
+
+app.put(
+  '/api/settings/smtp',
+  requireAuth,
+  requireRoles('admin'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body ?? {};
+    const current = getPublicSmtpSettings();
+    const payload = {
+      enabled: Boolean(body.enabled),
+      host: String(body.host ?? ''),
+      port: Number(body.port ?? 587),
+      secure: Boolean(body.secure),
+      user: String(body.user ?? ''),
+      pass: typeof body.pass === 'string' ? body.pass : undefined,
+      clear_pass: Boolean(body.clear_pass),
+      from_email: String(body.from_email ?? ''),
+      reject_unauthorized:
+        body.reject_unauthorized === undefined ? true : Boolean(body.reject_unauthorized),
+    };
+
+    const err = validateSmtpPayload(payload, current.has_pass);
+    if (err) {
+      res.status(400).json({ error: err });
+      return;
+    }
+
+    const updated = updateSmtpSettings(payload);
+    res.json({
+      settings: updated,
+      message: updated.configured
+        ? 'Configuração SMTP salva e ativa para envio real de e-mails.'
+        : 'Configuração SMTP salva (envio externo desativado ou incompleto).',
+    });
+  },
+);
+
+app.post(
+  '/api/settings/smtp/verify',
+  requireAuth,
+  requireRoles('admin'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body && Object.keys(req.body).length > 0 ? req.body : undefined;
+    const override = body
+      ? {
+          enabled: true,
+          host: body.host !== undefined ? String(body.host) : undefined,
+          port: body.port !== undefined ? Number(body.port) : undefined,
+          secure: body.secure !== undefined ? Boolean(body.secure) : undefined,
+          user: body.user !== undefined ? String(body.user) : undefined,
+          pass: typeof body.pass === 'string' ? body.pass : undefined,
+          clear_pass: Boolean(body.clear_pass),
+          from_email: body.from_email !== undefined ? String(body.from_email) : undefined,
+          reject_unauthorized:
+            body.reject_unauthorized !== undefined ? Boolean(body.reject_unauthorized) : undefined,
+        }
+      : undefined;
+
+    const result = await verifySmtpConnection(override);
+    if (!result.ok) {
+      res.status(400).json({
+        ok: false,
+        error: result.error ?? 'Não foi possível validar a conexão SMTP.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      message: 'Conexão e autenticação SMTP validadas com sucesso!',
+    });
+  },
+);
+
+app.post(
+  '/api/settings/smtp/test',
+  requireAuth,
+  requireRoles('admin', 'operador'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const recipient = String(req.body?.recipient ?? '').trim();
+    if (!isValidEmail(recipient)) {
+      res.status(400).json({ error: 'Informe um e-mail de destino válido para o teste.' });
+      return;
+    }
+
+    const bodySettings = req.body?.settings;
+    const override =
+      bodySettings && typeof bodySettings === 'object' && req.authUser?.role === 'admin'
+        ? {
+            enabled: true,
+            host: bodySettings.host !== undefined ? String(bodySettings.host) : undefined,
+            port: bodySettings.port !== undefined ? Number(bodySettings.port) : undefined,
+            secure: bodySettings.secure !== undefined ? Boolean(bodySettings.secure) : undefined,
+            user: bodySettings.user !== undefined ? String(bodySettings.user) : undefined,
+            pass: typeof bodySettings.pass === 'string' ? bodySettings.pass : undefined,
+            clear_pass: Boolean(bodySettings.clear_pass),
+            from_email:
+              bodySettings.from_email !== undefined ? String(bodySettings.from_email) : undefined,
+            reject_unauthorized:
+              bodySettings.reject_unauthorized !== undefined
+                ? Boolean(bodySettings.reject_unauthorized)
+                : undefined,
+          }
+        : undefined;
+
+    const result = await sendTestEmail(recipient, override);
+    if (!result.ok) {
+      res.status(400).json({
+        ok: false,
+        delivery_status: result.delivery_status,
+        error: result.error ?? 'Falha ao enviar e-mail de teste.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      delivery_status: result.delivery_status,
+      message: `E-mail de teste enviado com sucesso para ${recipient}!`,
     });
   },
 );

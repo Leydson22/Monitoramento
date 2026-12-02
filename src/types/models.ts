@@ -42,6 +42,7 @@ export interface NetworkAsset {
   downtime_started_at: string | null;
   last_checked_at: string | null;
   created_at: string;
+  simulated_fault?: boolean;
 }
 
 export interface TelemetryPoint {
@@ -79,7 +80,34 @@ export interface EmailOutboxItem {
   body: string;
   category: 'alerta_ativo' | 'recuperacao_senha';
   delivery_status: 'enviado_smtp' | 'caixa_local';
+  error_message?: string;
   created_at: string;
+}
+
+export interface SmtpSettingsPublic {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  has_pass: boolean;
+  from_email: string;
+  reject_unauthorized: boolean;
+  source: 'database' | 'env' | 'none';
+  configured: boolean;
+  updated_at: string | null;
+}
+
+export interface SmtpSettingsUpdatePayload {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass?: string;
+  clear_pass?: boolean;
+  from_email: string;
+  reject_unauthorized: boolean;
 }
 
 export interface ActiveScreenAlert {

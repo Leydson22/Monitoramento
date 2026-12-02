@@ -15,8 +15,10 @@ import { AssetDetailDrawer } from './components/AssetDetailDrawer';
 import { AssetsView } from './components/AssetsView';
 import { UsersView } from './components/UsersView';
 import { LogsView } from './components/LogsView';
+import { useTheme } from './hooks/useTheme';
 
 export default function App() {
+  const { theme, toggleTheme } = useTheme();
   const [booting, setBooting] = useState(true);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [smtpConfigured, setSmtpConfigured] = useState(false);
@@ -104,6 +106,8 @@ export default function App() {
       <AuthScreen
         needsAdminSetup={needsAdminSetup}
         smtpConfigured={smtpConfigured}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -158,6 +162,8 @@ export default function App() {
       user={user}
       activeSection={section}
       activeAlertCount={snapshot?.activeAlerts.length ?? 0}
+      theme={theme}
+      onToggleTheme={toggleTheme}
       onSelectSection={handleSelectSection}
       onLogout={handleLogout}
       primaryAction={primaryAction}
@@ -167,7 +173,10 @@ export default function App() {
           snapshot={snapshot}
           loading={snapshotLoading}
           userRole={user.role}
-          onRefresh={fetchSnapshot}
+          onRefresh={async () => {
+            const fresh = await api.checkAllAssetsNow();
+            setSnapshot(fresh);
+          }}
           onToggleEngine={async (running) => {
             await api.setEngineRunning(running);
             await fetchSnapshot();
@@ -205,6 +214,7 @@ export default function App() {
 
       <AssetDetailDrawer
         asset={selectedAsset}
+        theme={theme}
         onClose={() => setSelectedAssetId(null)}
       />
     </AppShell>

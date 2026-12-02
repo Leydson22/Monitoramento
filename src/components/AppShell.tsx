@@ -4,12 +4,15 @@ import {
   Database,
   LogOut,
   Menu,
+  Moon,
   Network,
   Server,
+  Sun,
   Users,
   X,
 } from 'lucide-react';
 import type { UserRecord } from '../types/models';
+import type { ThemeMode } from '../hooks/useTheme';
 import { canManageAssets, canManageUsers, roleLabel } from '../utils/validation';
 
 export type AppSection = 'monitoring' | 'assets' | 'users' | 'logs';
@@ -18,6 +21,8 @@ interface AppShellProps {
   user: UserRecord;
   activeSection: AppSection;
   activeAlertCount: number;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
   onSelectSection: (section: AppSection) => void;
   onLogout: () => void;
   primaryAction?: React.ReactNode;
@@ -42,12 +47,15 @@ export function AppShell({
   user,
   activeSection,
   activeAlertCount,
+  theme,
+  onToggleTheme,
   onSelectSection,
   onLogout,
   primaryAction,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const isDark = theme === 'dark';
 
   const allNavItems: NavItem[] = [
     {
@@ -86,11 +94,11 @@ export function AppShell({
     <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
       {/* Desktop Fixed Sidebar (256px) */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-20">
-        <div className="h-16 px-6 flex items-center gap-3 border-b border-slate-200 shrink-0 bg-[#288697]">
+        <div className="h-16 px-6 flex items-center gap-3 border-b border-slate-200 shrink-0 bg-[#288697] dark:bg-slate-900">
           <div className="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center shrink-0">
             <Network className="w-4 h-4 text-white" aria-hidden="true" />
           </div>
-          <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+          <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
             NetPulse Local
           </span>
         </div>
@@ -127,6 +135,35 @@ export function AppShell({
             );
           })}
         </nav>
+
+        {/* Left Sidebar Theme Toggle */}
+        <div className="px-3 pb-3">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-pressed={isDark}
+            aria-label={isDark ? 'Alternar para tema claro' : 'Alternar para tema escuro'}
+            title={isDark ? 'Alternar para tema claro' : 'Alternar para tema escuro'}
+            className="w-full min-h-[42px] flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <span className="flex items-center gap-3">
+              {isDark ? (
+                <Moon className="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
+              ) : (
+                <Sun className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
+              )}
+              <span>{isDark ? 'Tema Escuro' : 'Tema Claro'}</span>
+            </span>
+            <span
+              aria-hidden="true"
+              className={`w-9 h-5 rounded-full p-0.5 transition-colors flex items-center ${
+                isDark ? 'bg-sky-600 justify-end' : 'bg-slate-300 justify-start'
+              }`}
+            >
+              <span className="w-4 h-4 rounded-full bg-white shadow-xs block" />
+            </span>
+          </button>
+        </div>
 
         <div className="p-4 border-t border-slate-200">
           <div className="px-2">
@@ -201,6 +238,33 @@ export function AppShell({
                 );
               })}
             </nav>
+
+            <div className="px-3 pb-3">
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-pressed={isDark}
+                aria-label={isDark ? 'Alternar para tema claro' : 'Alternar para tema escuro'}
+                className="w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-sm font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <span className="flex items-center gap-3">
+                  {isDark ? (
+                    <Moon className="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Sun className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{isDark ? 'Tema Escuro' : 'Tema Claro'}</span>
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`w-9 h-5 rounded-full p-0.5 transition-colors flex items-center ${
+                    isDark ? 'bg-sky-600 justify-end' : 'bg-slate-300 justify-start'
+                  }`}
+                >
+                  <span className="w-4 h-4 rounded-full bg-white shadow-xs block" />
+                </span>
+              </button>
+            </div>
 
             <div className="p-4 border-t border-slate-200">
               <p className="text-sm font-semibold text-slate-900 truncate">{user.full_name}</p>

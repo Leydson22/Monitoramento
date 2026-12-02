@@ -5,6 +5,8 @@ import type {
   IncidentLog,
   MonitoringSnapshotResponse,
   NetworkAsset,
+  SmtpSettingsPublic,
+  SmtpSettingsUpdatePayload,
   TelemetryPoint,
   UserRecord,
 } from '../types/models';
@@ -186,6 +188,12 @@ export const api = {
     return request<MonitoringSnapshotResponse>('/api/monitoring/snapshot');
   },
 
+  checkAllAssetsNow(): Promise<MonitoringSnapshotResponse> {
+    return request<MonitoringSnapshotResponse>('/api/monitoring/check-all', {
+      method: 'POST',
+    });
+  },
+
   getAssetHistory(id: number): Promise<{
     asset: NetworkAsset;
     history: TelemetryPoint[];
@@ -227,8 +235,58 @@ export const api = {
     return request<{ logs: IncidentLog[] }>(`/api/logs${suffix}`);
   },
 
-  listEmails(): Promise<{ emails: EmailOutboxItem[]; smtpConfigured: boolean }> {
-    return request<{ emails: EmailOutboxItem[]; smtpConfigured: boolean }>('/api/emails');
+  listEmails(): Promise<{
+    emails: EmailOutboxItem[];
+    smtpConfigured: boolean;
+    smtpSettings?: SmtpSettingsPublic;
+  }> {
+    return request<{
+      emails: EmailOutboxItem[];
+      smtpConfigured: boolean;
+      smtpSettings?: SmtpSettingsPublic;
+    }>('/api/emails');
+  },
+
+  resendEmail(id: number): Promise<{ ok: boolean; item: EmailOutboxItem; message: string }> {
+    return request<{ ok: boolean; item: EmailOutboxItem; message: string }>(
+      `/api/emails/${id}/resend`,
+      { method: 'POST' },
+    );
+  },
+
+  getSmtpSettings(): Promise<{ settings: SmtpSettingsPublic }> {
+    return request<{ settings: SmtpSettingsPublic }>('/api/settings/smtp');
+  },
+
+  updateSmtpSettings(
+    payload: SmtpSettingsUpdatePayload,
+  ): Promise<{ settings: SmtpSettingsPublic; message: string }> {
+    return request<{ settings: SmtpSettingsPublic; message: string }>('/api/settings/smtp', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  verifySmtpSettings(
+    payload?: Partial<SmtpSettingsUpdatePayload>,
+  ): Promise<{ ok: boolean; message: string }> {
+    return request<{ ok: boolean; message: string }>('/api/settings/smtp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  sendTestEmail(
+    recipient: string,
+    settings?: Partial<SmtpSettingsUpdatePayload>,
+  ): Promise<{ ok: boolean; delivery_status: string; message: string }> {
+    return request<{ ok: boolean; delivery_status: string; message: string }>(
+      '/api/settings/smtp/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ recipient, settings }),
+      },
+    );
   },
 
   async downloadPythonAgent(): Promise<string> {

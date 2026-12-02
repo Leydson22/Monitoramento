@@ -1,4 +1,3 @@
-import nodemailer from 'nodemailer';
 import type {
   ActiveScreenAlert,
   NetworkAsset,
@@ -6,16 +5,32 @@ import type {
 } from '../types/models';
 import { evaluateAssetStatus } from '../utils/validation';
 import { db, mapAssetRow, type RawAssetRow } from './db';
+import {
+  dispatchEmailNotification,
+  isSmtpConfigured,
+} from './emailService';
+import {
+  collectLocalHostTelemetry,
+  isLocalHostTarget,
+  probeHost,
+} from './networkProbe';
+
+export { dispatchEmailNotification, isSmtpConfigured };
 
 const MAX_HISTORY_POINTS = 28;
-const TICK_INTERVAL_MS = 3000;
+const SCHEDULER_POLL_MS = 1000;
+const MAX_CONCURRENT_PROBES = 8;
+const PING_TIMEOUT_MS = 1500;
 
 interface RuntimeState {
   historyByAsset: Map<number, TelemetryPoint[]>;
   forcedOfflineIds: Set<number>;
   activeAlerts: Map<number, ActiveScreenAlert>;
   openIncidentByAsset: Map<number, number>;
+  lastSampledMsByAsset: Map<number, number>;
+  inFlightAssetIds: Set<number>;
   engineRunning: boolean;
+  tickInProgress: boolean;
   timer: NodeJS.Timeout | null;
 }
 
@@ -24,72 +39,12 @@ const state: RuntimeState = {
   forcedOfflineIds: new Set(),
   activeAlerts: new Map(),
   openIncidentByAsset: new Map(),
+  lastSampledMsByAsset: new Map(),
+  inFlightAssetIds: new Set(),
   engineRunning: true,
+  tickInProgress: false,
   timer: null,
 };
-
-export function isSmtpConfigured(): boolean {
-  return Boolean(
-    process.env.SMTP_HOST?.trim() &&
-      process.env.SMTP_USER?.trim() &&
-      process.env.SMTP_PASS?.trim(),
-  );
-}
-
-export async function dispatchEmailNotification(params: {
-  recipient: string;
-  subject: string;
-  body: string;
-  category: 'alerta_ativo' | 'recuperacao_senha';
-}): Promise<'enviado_smtp' | 'caixa_local'> {
-  let deliveryStatus: 'enviado_smtp' | 'caixa_local' = 'caixa_local';
-
-  if (isSmtpConfigured()) {
-    try {
-      const transporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: Number(process.env.SMTP_PORT || 587) === 465,
-        auth: {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
-        },
-      });
-      await transporter.sendMail({
-        from: process.env.SMTP_FROM || process.env.SMTP_USER,
-        to: params.recipient,
-        subject: params.subject,
-        text: params.body,
-      });
-      deliveryStatus = 'enviado_smtp';
-    } catch {
-      deliveryStatus = 'caixa_local';
-    }
-  }
-
-  db.prepare(
-    `INSERT INTO email_outbox (recipient, subject, body, category, delivery_status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(
-    params.recipient,
-    params.subject,
-    params.body,
-    params.category,
-    deliveryStatus,
-    new Date().toISOString(),
-  );
-
-  return deliveryStatus;
-}
-
-function clamp(n: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, n));
-}
-
-function jitter(base: number, delta: number, min: number, max: number): number {
-  const next = base + (Math.random() - 0.5) * 2 * delta;
-  return Number(clamp(next, min, max).toFixed(1));
-}
 
 function formatTimeLabel(iso: string): string {
   const d = new Date(iso);
@@ -109,304 +64,392 @@ function pushHistoryPoint(assetId: number, point: TelemetryPoint): void {
   state.historyByAsset.set(assetId, list);
 }
 
-function seedHistoryForAsset(asset: NetworkAsset): void {
-  if (state.historyByAsset.has(asset.id)) return;
-  const now = Date.now();
-  const points: TelemetryPoint[] = [];
-  let cpu = asset.cpu_usage ?? (asset.asset_type === 'servidor' ? 44 : 22);
-  let mem = asset.memory_usage ?? (asset.asset_type === 'servidor' ? 63 : 35);
-  let temp = asset.temperature_c ?? (asset.asset_type === 'servidor' ? 49 : 41);
-  let rx = asset.network_rx_mbps ?? (asset.asset_type === 'switch' ? 540 : 280);
-  let tx = asset.network_tx_mbps ?? (asset.asset_type === 'switch' ? 490 : 190);
-  let ping = asset.last_ping_ms ?? (asset.asset_type === 'periferico' ? 10.5 : 3.2);
-
-  for (let i = 12; i >= 1; i -= 1) {
-    const ts = new Date(now - i * TICK_INTERVAL_MS).toISOString();
-    ping = jitter(ping, asset.asset_type === 'periferico' ? 2.1 : 0.9, 0.8, 35);
-    if (asset.asset_type === 'periferico') {
-      points.push({
-        timestamp: ts,
-        label: formatTimeLabel(ts),
-        ping_ms: ping,
-        cpu_usage: null,
-        memory_usage: null,
-        temperature_c: null,
-        network_rx_mbps: null,
-        network_tx_mbps: null,
-        status: 'online',
-      });
-    } else {
-      cpu = jitter(cpu, 4.2, 8, 78);
-      mem = jitter(mem, 1.5, 22, 84);
-      temp = jitter(temp, 1.1, 34, 65);
-      rx = jitter(rx, 42, 40, 950);
-      tx = jitter(tx, 36, 30, 920);
-      points.push({
-        timestamp: ts,
-        label: formatTimeLabel(ts),
-        ping_ms: ping,
-        cpu_usage: cpu,
-        memory_usage: mem,
-        temperature_c: temp,
-        network_rx_mbps: rx,
-        network_tx_mbps: tx,
-        status: 'online',
-      });
-    }
-  }
-  state.historyByAsset.set(asset.id, points);
+export function isAssetSimulatedFault(assetId: number): boolean {
+  return state.forcedOfflineIds.has(assetId);
 }
 
-async function sampleAsset(row: RawAssetRow, isManual: boolean): Promise<NetworkAsset> {
+export function enrichAssetWithRuntime(asset: NetworkAsset): NetworkAsset {
+  return {
+    ...asset,
+    simulated_fault: state.forcedOfflineIds.has(asset.id),
+  };
+}
+
+interface SampleOptions {
+  isManual: boolean;
+  suppressAlerts?: boolean;
+}
+
+async function sampleAsset(
+  row: RawAssetRow,
+  options: SampleOptions,
+): Promise<NetworkAsset> {
   const asset = mapAssetRow(row);
-  seedHistoryForAsset(asset);
 
-  if (!asset.monitoring_enabled && !isManual) {
-    return asset;
+  if (!asset.monitoring_enabled && !options.isManual) {
+    return enrichAssetWithRuntime(asset);
   }
 
-  const nowIso = new Date().toISOString();
-  const isForcedOffline = state.forcedOfflineIds.has(asset.id);
-  const pingOk = !isForcedOffline;
+  if (state.inFlightAssetIds.has(asset.id) && !options.isManual) {
+    return enrichAssetWithRuntime(asset);
+  }
 
-  let nextPing: number | null = null;
-  let nextCpu: number | null = null;
-  let nextMem: number | null = null;
-  let nextTemp: number | null = null;
-  let nextRx: number | null = null;
-  let nextTx: number | null = null;
+  state.inFlightAssetIds.add(asset.id);
+  try {
+    const isForcedOffline = state.forcedOfflineIds.has(asset.id);
 
-  if (pingOk) {
-    const basePing = asset.last_ping_ms ?? (asset.asset_type === 'periferico' ? 11.2 : 3.4);
-    nextPing = jitter(basePing, asset.asset_type === 'periferico' ? 2.4 : 1.0, 0.7, 48);
+    let pingOk = false;
+    let nextPing: number | null = null;
+    let packetLossPct = 100;
+    let probeError: string | undefined;
 
-    if (asset.asset_type !== 'periferico') {
-      nextCpu = jitter(asset.cpu_usage ?? 38, 5.0, 6, 82);
-      nextMem = jitter(asset.memory_usage ?? 54, 1.6, 18, 86);
-      nextTemp = jitter(asset.temperature_c ?? 46, 1.3, 32, 68);
-      nextRx = jitter(asset.network_rx_mbps ?? 320, 48, 25, 980);
-      nextTx = jitter(asset.network_tx_mbps ?? 210, 40, 20, 940);
+    if (isForcedOffline) {
+      pingOk = false;
+      nextPing = null;
+      packetLossPct = 100;
+      probeError = 'Falha simulada manualmente para teste de alerta.';
+    } else {
+      const probe = await probeHost(asset.ip_address, PING_TIMEOUT_MS);
+      pingOk = probe.reachable;
+      nextPing = probe.pingMs;
+      packetLossPct = probe.packetLossPct;
+      probeError = probe.error;
     }
-  }
 
-  const evaluation = evaluateAssetStatus({
-    assetType: asset.asset_type,
-    pingOk,
-    pingMs: nextPing,
-    cpuUsage: nextCpu,
-    tempC: nextTemp,
-    cpuThreshold: asset.cpu_threshold,
-    tempThreshold: asset.temp_threshold,
-    pingThresholdMs: asset.ping_threshold_ms,
-  });
+    const nowIso = new Date().toISOString();
+    state.lastSampledMsByAsset.set(asset.id, Date.now());
 
-  const previousStatus = asset.status;
-  let downtimeStartedAt = asset.downtime_started_at;
+    // Re-check that asset still exists in case it was deleted while ping was in flight
+    const freshRow = db
+      .prepare('SELECT * FROM network_assets WHERE id = ?')
+      .get(asset.id) as RawAssetRow | undefined;
+    if (!freshRow) {
+      return enrichAssetWithRuntime(asset);
+    }
+    const freshAsset = mapAssetRow(freshRow);
 
-  // Handle transition into OFFLINE (ping loss)
-  if (evaluation.status === 'offline' && previousStatus !== 'offline') {
-    downtimeStartedAt = nowIso;
-    const shouldSendEmail =
-      (asset.alert_mode === 'email' || asset.alert_mode === 'ambos') &&
-      Boolean(asset.alert_email);
+    let nextCpu: number | null = null;
+    let nextMem: number | null = null;
+    const nextTemp: number | null = null;
+    const nextRx: number | null = null;
+    const nextTx: number | null = null;
 
-    const logDetails =
-      asset.asset_type === 'periferico'
-        ? `Perda de ping registrada no banco para periférico ${asset.name} (${asset.ip_address}) em ${asset.location}. ${evaluation.alertReason ?? ''}`
-        : `Ativo ${asset.name} (${asset.ip_address}) ficou indisponível (perda de ping). Canal de alerta: ${asset.alert_mode}.`;
+    if (pingOk && freshAsset.asset_type !== 'periferico' && isLocalHostTarget(freshAsset.ip_address)) {
+      const localStats = collectLocalHostTelemetry();
+      nextCpu = localStats.cpuUsage;
+      nextMem = localStats.memoryUsage;
+    }
 
-    const inserted = db
-      .prepare(
+    const evaluation = evaluateAssetStatus({
+      assetType: freshAsset.asset_type,
+      pingOk,
+      pingMs: nextPing,
+      cpuUsage: nextCpu,
+      tempC: nextTemp,
+      cpuThreshold: freshAsset.cpu_threshold,
+      tempThreshold: freshAsset.temp_threshold,
+      pingThresholdMs: freshAsset.ping_threshold_ms,
+    });
+
+    const previousStatus = freshAsset.status;
+    const isInitialCheck = freshAsset.last_checked_at === null || Boolean(options.suppressAlerts);
+    let downtimeStartedAt = freshAsset.downtime_started_at;
+
+    if (evaluation.status === 'offline') {
+      if (!downtimeStartedAt) {
+        downtimeStartedAt = nowIso;
+      }
+
+      if (!isInitialCheck && previousStatus !== 'offline') {
+        const shouldSendEmail =
+          (freshAsset.alert_mode === 'email' || freshAsset.alert_mode === 'ambos') &&
+          Boolean(freshAsset.alert_email);
+
+        const reasonDetail = probeError ?? evaluation.alertReason ?? 'Perda de conectividade ICMP.';
+        const logDetails =
+          freshAsset.asset_type === 'periferico'
+            ? `Perda de ping registrada no banco para periférico ${freshAsset.name} (${freshAsset.ip_address}) em ${freshAsset.location}. ${reasonDetail}`
+            : `Ativo ${freshAsset.name} (${freshAsset.ip_address}) ficou indisponível na rede. ${reasonDetail} Canal de alerta: ${freshAsset.alert_mode}.`;
+
+        const inserted = db
+          .prepare(
+            `INSERT INTO incident_logs (
+               asset_id, asset_name, asset_type, ip_address, event_type, severity,
+               lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
+             ) VALUES (?, ?, ?, ?, 'ping_loss', 'critico', ?, NULL, NULL, ?, ?, ?)`,
+          )
+          .run(
+            freshAsset.id,
+            freshAsset.name,
+            freshAsset.asset_type,
+            freshAsset.ip_address,
+            nowIso,
+            freshAsset.alert_mode,
+            shouldSendEmail ? 1 : 0,
+            logDetails,
+          );
+
+        state.openIncidentByAsset.set(freshAsset.id, Number(inserted.lastInsertRowid));
+
+        if (freshAsset.alert_mode === 'tela' || freshAsset.alert_mode === 'ambos') {
+          state.activeAlerts.set(freshAsset.id, {
+            id: `alert-${freshAsset.id}-${Date.now()}`,
+            asset_id: freshAsset.id,
+            asset_name: freshAsset.name,
+            asset_type: freshAsset.asset_type,
+            ip_address: freshAsset.ip_address,
+            severity: 'critico',
+            alert_mode: freshAsset.alert_mode,
+            message: `${freshAsset.name} (${freshAsset.ip_address}) sem resposta de ping na rede.`,
+            started_at: nowIso,
+          });
+        }
+
+        if (shouldSendEmail) {
+          await dispatchEmailNotification({
+            recipient: freshAsset.alert_email,
+            subject: `[NetPulse ALERTA CRÍTICO] Perda de Ping — ${freshAsset.name} (${freshAsset.ip_address})`,
+            body: `Alerta automático NetPulse Local\n\nAtivo: ${freshAsset.name}\nTipo: ${freshAsset.asset_type}\nIP/Host: ${freshAsset.ip_address}\nLocalização: ${freshAsset.location}\nData/Hora da Perda: ${new Date(nowIso).toLocaleString('pt-BR')}\nMotivo: ${reasonDetail}\n\nO registro de inatividade foi gravado no banco de dados local.`,
+            category: 'alerta_ativo',
+          });
+        }
+      }
+    } else if (previousStatus === 'offline') {
+      // Handle recovery from OFFLINE
+      if (!isInitialCheck) {
+        const startedMs = downtimeStartedAt ? Date.parse(downtimeStartedAt) : Date.now();
+        const durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+        const openLogId = state.openIncidentByAsset.get(freshAsset.id);
+
+        if (openLogId) {
+          db.prepare(
+            `UPDATE incident_logs
+             SET recovered_at = ?, duration_sec = ?
+             WHERE id = ?`,
+          ).run(nowIso, durationSec, openLogId);
+          state.openIncidentByAsset.delete(freshAsset.id);
+        }
+
+        const shouldSendRecoveryEmail =
+          (freshAsset.alert_mode === 'email' || freshAsset.alert_mode === 'ambos') &&
+          Boolean(freshAsset.alert_email);
+
+        db.prepare(
+          `INSERT INTO incident_logs (
+             asset_id, asset_name, asset_type, ip_address, event_type, severity,
+             lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
+           ) VALUES (?, ?, ?, ?, 'recovery', 'info', ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          freshAsset.id,
+          freshAsset.name,
+          freshAsset.asset_type,
+          freshAsset.ip_address,
+          downtimeStartedAt ?? nowIso,
+          nowIso,
+          durationSec,
+          freshAsset.alert_mode,
+          shouldSendRecoveryEmail ? 1 : 0,
+          `Conectividade restabelecida para ${freshAsset.name} (${freshAsset.ip_address}). Ping atual: ${nextPing?.toFixed(1) ?? '-'} ms. Inatividade total: ${durationSec}s.`,
+        );
+
+        if (shouldSendRecoveryEmail) {
+          await dispatchEmailNotification({
+            recipient: freshAsset.alert_email,
+            subject: `[NetPulse RECUPERADO] Conectividade Restabelecida — ${freshAsset.name} (${freshAsset.ip_address})`,
+            body: `Notificação de recuperação NetPulse Local\n\nAtivo: ${freshAsset.name}\nTipo: ${freshAsset.asset_type}\nIP/Host: ${freshAsset.ip_address}\nLocalização: ${freshAsset.location}\nData/Hora da Recuperação: ${new Date(nowIso).toLocaleString('pt-BR')}\nPing Atual: ${nextPing?.toFixed(1) ?? '-'} ms\nTempo Total de Inatividade: ${durationSec}s`,
+            category: 'alerta_ativo',
+          });
+        }
+      }
+
+      downtimeStartedAt = null;
+      state.activeAlerts.delete(freshAsset.id);
+    } else if (!isInitialCheck && evaluation.status === 'alerta' && previousStatus === 'online') {
+      const shouldSendEmail =
+        (freshAsset.alert_mode === 'email' || freshAsset.alert_mode === 'ambos') &&
+        Boolean(freshAsset.alert_email);
+
+      db.prepare(
         `INSERT INTO incident_logs (
            asset_id, asset_name, asset_type, ip_address, event_type, severity,
            lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
-         ) VALUES (?, ?, ?, ?, 'ping_loss', 'critico', ?, NULL, NULL, ?, ?, ?)`,
-      )
-      .run(
-        asset.id,
-        asset.name,
-        asset.asset_type,
-        asset.ip_address,
+         ) VALUES (?, ?, ?, ?, 'threshold_alert', 'alerta', ?, NULL, NULL, ?, ?, ?)`,
+      ).run(
+        freshAsset.id,
+        freshAsset.name,
+        freshAsset.asset_type,
+        freshAsset.ip_address,
         nowIso,
-        asset.alert_mode,
+        freshAsset.alert_mode,
         shouldSendEmail ? 1 : 0,
-        logDetails,
+        evaluation.alertReason ?? 'Limiar de telemetria excedido.',
       );
 
-    state.openIncidentByAsset.set(asset.id, Number(inserted.lastInsertRowid));
+      if (freshAsset.alert_mode === 'tela' || freshAsset.alert_mode === 'ambos') {
+        state.activeAlerts.set(freshAsset.id, {
+          id: `warn-${freshAsset.id}-${Date.now()}`,
+          asset_id: freshAsset.id,
+          asset_name: freshAsset.name,
+          asset_type: freshAsset.asset_type,
+          ip_address: freshAsset.ip_address,
+          severity: 'alerta',
+          alert_mode: freshAsset.alert_mode,
+          message: `${freshAsset.name}: ${evaluation.alertReason ?? 'Atenção na telemetria.'}`,
+          started_at: nowIso,
+        });
+      }
 
-    if (asset.alert_mode === 'tela' || asset.alert_mode === 'ambos') {
-      state.activeAlerts.set(asset.id, {
-        id: `alert-${asset.id}-${Date.now()}`,
-        asset_id: asset.id,
-        asset_name: asset.name,
-        asset_type: asset.asset_type,
-        ip_address: asset.ip_address,
-        severity: 'critico',
-        alert_mode: asset.alert_mode,
-        message: `${asset.name} (${asset.ip_address}) sem resposta de ping.`,
-        started_at: nowIso,
-      });
-    }
-
-    if (shouldSendEmail) {
-      await dispatchEmailNotification({
-        recipient: asset.alert_email,
-        subject: `[NetPulse ALERTA CRÍTICO] Perda de Ping — ${asset.name} (${asset.ip_address})`,
-        body: `Alerta automático NetPulse Local\n\nAtivo: ${asset.name}\nTipo: ${asset.asset_type}\nIP/Host: ${asset.ip_address}\nLocalização: ${asset.location}\nData/Hora da Perda: ${new Date(nowIso).toLocaleString('pt-BR')}\nMotivo: ${evaluation.alertReason ?? 'Perda de conectividade ICMP'}\n\nO registro de inatividade foi gravado no banco de dados local.`,
-        category: 'alerta_ativo',
-      });
-    }
-  } else if (evaluation.status !== 'offline' && previousStatus === 'offline') {
-    // Handle recovery from OFFLINE
-    const startedMs = downtimeStartedAt ? Date.parse(downtimeStartedAt) : Date.now();
-    const durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
-    const openLogId = state.openIncidentByAsset.get(asset.id);
-
-    if (openLogId) {
-      db.prepare(
-        `UPDATE incident_logs
-         SET recovered_at = ?, duration_sec = ?
-         WHERE id = ?`,
-      ).run(nowIso, durationSec, openLogId);
-      state.openIncidentByAsset.delete(asset.id);
+      if (shouldSendEmail) {
+        await dispatchEmailNotification({
+          recipient: freshAsset.alert_email,
+          subject: `[NetPulse ATENÇÃO] Limiar excedido — ${freshAsset.name}`,
+          body: `Alerta de telemetria NetPulse Local\n\nAtivo: ${freshAsset.name} (${freshAsset.ip_address})\nDetalhes: ${evaluation.alertReason ?? 'Limiar ultrapassado'}\nData/Hora: ${new Date(nowIso).toLocaleString('pt-BR')}`,
+          category: 'alerta_ativo',
+        });
+      }
+    } else if (evaluation.status === 'online') {
+      downtimeStartedAt = null;
+      if (state.activeAlerts.has(freshAsset.id)) {
+        state.activeAlerts.delete(freshAsset.id);
+      }
     }
 
     db.prepare(
-      `INSERT INTO incident_logs (
-         asset_id, asset_name, asset_type, ip_address, event_type, severity,
-         lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
-       ) VALUES (?, ?, ?, ?, 'recovery', 'info', ?, ?, ?, ?, 0, ?)`,
+      `UPDATE network_assets
+       SET status = ?,
+           last_ping_ms = ?,
+           cpu_usage = ?,
+           memory_usage = ?,
+           temperature_c = ?,
+           network_rx_mbps = ?,
+           network_tx_mbps = ?,
+           packet_loss_pct = ?,
+           downtime_started_at = ?,
+           last_checked_at = ?
+       WHERE id = ?`,
     ).run(
-      asset.id,
-      asset.name,
-      asset.asset_type,
-      asset.ip_address,
-      downtimeStartedAt ?? nowIso,
+      evaluation.status,
+      nextPing,
+      nextCpu,
+      nextMem,
+      nextTemp,
+      nextRx,
+      nextTx,
+      packetLossPct,
+      downtimeStartedAt,
       nowIso,
-      durationSec,
-      asset.alert_mode,
-      `Conectividade restabelecida para ${asset.name} (${asset.ip_address}). Ping atual: ${nextPing?.toFixed(1) ?? '-'} ms. Inatividade total: ${durationSec}s.`,
+      freshAsset.id,
     );
 
-    downtimeStartedAt = null;
-    state.activeAlerts.delete(asset.id);
-  } else if (evaluation.status === 'alerta' && previousStatus === 'online') {
-    const shouldSendEmail =
-      (asset.alert_mode === 'email' || asset.alert_mode === 'ambos') &&
-      Boolean(asset.alert_email);
+    pushHistoryPoint(freshAsset.id, {
+      timestamp: nowIso,
+      label: formatTimeLabel(nowIso),
+      ping_ms: nextPing,
+      cpu_usage: nextCpu,
+      memory_usage: nextMem,
+      temperature_c: nextTemp,
+      network_rx_mbps: nextRx,
+      network_tx_mbps: nextTx,
+      status: evaluation.status,
+    });
 
-    db.prepare(
-      `INSERT INTO incident_logs (
-         asset_id, asset_name, asset_type, ip_address, event_type, severity,
-         lost_at, recovered_at, duration_sec, alert_channel, email_sent, details
-       ) VALUES (?, ?, ?, ?, 'threshold_alert', 'alerta', ?, NULL, NULL, ?, ?, ?)`,
-    ).run(
-      asset.id,
-      asset.name,
-      asset.asset_type,
-      asset.ip_address,
-      nowIso,
-      asset.alert_mode,
-      shouldSendEmail ? 1 : 0,
-      evaluation.alertReason ?? 'Limiar de telemetria excedido.',
-    );
-
-    if (asset.alert_mode === 'tela' || asset.alert_mode === 'ambos') {
-      state.activeAlerts.set(asset.id, {
-        id: `warn-${asset.id}-${Date.now()}`,
-        asset_id: asset.id,
-        asset_name: asset.name,
-        asset_type: asset.asset_type,
-        ip_address: asset.ip_address,
-        severity: 'alerta',
-        alert_mode: asset.alert_mode,
-        message: `${asset.name}: ${evaluation.alertReason ?? 'Atenção na telemetria.'}`,
-        started_at: nowIso,
-      });
-    }
-
-    if (shouldSendEmail) {
-      await dispatchEmailNotification({
-        recipient: asset.alert_email,
-        subject: `[NetPulse ATENÇÃO] Limiar excedido — ${asset.name}`,
-        body: `Alerta de telemetria NetPulse Local\n\nAtivo: ${asset.name} (${asset.ip_address})\nDetalhes: ${evaluation.alertReason ?? 'Limiar ultrapassado'}\nData/Hora: ${new Date(nowIso).toLocaleString('pt-BR')}`,
-        category: 'alerta_ativo',
-      });
-    }
-  } else if (evaluation.status === 'online' && state.activeAlerts.has(asset.id)) {
-    state.activeAlerts.delete(asset.id);
+    const updatedRow = db
+      .prepare('SELECT * FROM network_assets WHERE id = ?')
+      .get(freshAsset.id) as RawAssetRow | undefined;
+    return enrichAssetWithRuntime(updatedRow ? mapAssetRow(updatedRow) : freshAsset);
+  } finally {
+    state.inFlightAssetIds.delete(asset.id);
   }
-
-  const packetLossPct = pingOk ? 0 : 100;
-
-  db.prepare(
-    `UPDATE network_assets
-     SET status = ?,
-         last_ping_ms = ?,
-         cpu_usage = ?,
-         memory_usage = ?,
-         temperature_c = ?,
-         network_rx_mbps = ?,
-         network_tx_mbps = ?,
-         packet_loss_pct = ?,
-         downtime_started_at = ?,
-         last_checked_at = ?
-     WHERE id = ?`,
-  ).run(
-    evaluation.status,
-    nextPing,
-    nextCpu,
-    nextMem,
-    nextTemp,
-    nextRx,
-    nextTx,
-    packetLossPct,
-    downtimeStartedAt,
-    nowIso,
-    asset.id,
-  );
-
-  pushHistoryPoint(asset.id, {
-    timestamp: nowIso,
-    label: formatTimeLabel(nowIso),
-    ping_ms: nextPing,
-    cpu_usage: nextCpu,
-    memory_usage: nextMem,
-    temperature_c: nextTemp,
-    network_rx_mbps: nextRx,
-    network_tx_mbps: nextTx,
-    status: evaluation.status,
-  });
-
-  const updatedRow = db
-    .prepare('SELECT * FROM network_assets WHERE id = ?')
-    .get(asset.id) as RawAssetRow;
-  return mapAssetRow(updatedRow);
 }
 
-export async function runMonitoringTick(): Promise<void> {
-  if (!state.engineRunning) return;
-  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
-  for (const row of rows) {
-    await sampleAsset(row, false);
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+
+  async function consume(): Promise<void> {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current]);
+    }
   }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => consume());
+  await Promise.all(workers);
+  return results;
+}
+
+export async function runMonitoringTick(forceAll = false): Promise<void> {
+  if (!forceAll && !state.engineRunning) return;
+  if (state.tickInProgress && !forceAll) return;
+
+  if (!forceAll) {
+    state.tickInProgress = true;
+  }
+
+  try {
+    const now = Date.now();
+    const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
+    const dueRows = rows.filter((row) => {
+      if (!row.monitoring_enabled && !forceAll) return false;
+      if (forceAll) return true;
+      const lastMs = state.lastSampledMsByAsset.get(row.id);
+      if (lastMs === undefined) return true;
+      const intervalMs = Math.max(3, row.check_interval_sec || 5) * 1000;
+      return now - lastMs >= intervalMs;
+    });
+
+    if (dueRows.length === 0) return;
+
+    await runWithConcurrency(dueRows, MAX_CONCURRENT_PROBES, (row) =>
+      sampleAsset(row, { isManual: forceAll }),
+    );
+  } finally {
+    if (!forceAll) {
+      state.tickInProgress = false;
+    }
+  }
+}
+
+export async function probeAllAssetsNow(): Promise<NetworkAsset[]> {
+  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
+  return runWithConcurrency(rows, MAX_CONCURRENT_PROBES, (row) =>
+    sampleAsset(row, { isManual: true }),
+  );
+}
+
+export async function probeAssetImmediate(
+  assetId: number,
+  options?: { suppressAlerts?: boolean },
+): Promise<NetworkAsset | null> {
+  const row = db
+    .prepare('SELECT * FROM network_assets WHERE id = ?')
+    .get(assetId) as RawAssetRow | undefined;
+  if (!row) return null;
+  return sampleAsset(row, {
+    isManual: true,
+    suppressAlerts: options?.suppressAlerts,
+  });
 }
 
 export function startMonitoringEngine(): void {
   if (state.timer) return;
-  // Seed initial history synchronously
-  const rows = db.prepare('SELECT * FROM network_assets ORDER BY id ASC').all() as RawAssetRow[];
-  for (const row of rows) {
-    seedHistoryForAsset(mapAssetRow(row));
-  }
+  // Trigger an immediate real network probe of all configured assets on startup
+  void runMonitoringTick(false);
   state.timer = setInterval(() => {
-    void runMonitoringTick();
-  }, TICK_INTERVAL_MS);
+    void runMonitoringTick(false);
+  }, SCHEDULER_POLL_MS);
 }
 
 export function setEngineRunning(running: boolean): boolean {
   state.engineRunning = running;
+  if (running) {
+    void runMonitoringTick(false);
+  }
   return state.engineRunning;
 }
 
@@ -415,12 +458,6 @@ export function isEngineRunning(): boolean {
 }
 
 export function getAssetHistory(assetId: number): TelemetryPoint[] {
-  const row = db
-    .prepare('SELECT * FROM network_assets WHERE id = ?')
-    .get(assetId) as RawAssetRow | undefined;
-  if (row) {
-    seedHistoryForAsset(mapAssetRow(row));
-  }
   return state.historyByAsset.get(assetId) ?? [];
 }
 
@@ -437,6 +474,7 @@ export function clearAssetRuntime(assetId: number): void {
   state.forcedOfflineIds.delete(assetId);
   state.activeAlerts.delete(assetId);
   state.openIncidentByAsset.delete(assetId);
+  state.lastSampledMsByAsset.delete(assetId);
 }
 
 export async function triggerManualPing(assetId: number): Promise<NetworkAsset | null> {
@@ -445,7 +483,7 @@ export async function triggerManualPing(assetId: number): Promise<NetworkAsset |
     .get(assetId) as RawAssetRow | undefined;
   if (!row) return null;
 
-  const updated = await sampleAsset(row, true);
+  const updated = await sampleAsset(row, { isManual: true });
   db.prepare(
     `INSERT INTO incident_logs (
        asset_id, asset_name, asset_type, ip_address, event_type, severity,
@@ -461,7 +499,7 @@ export async function triggerManualPing(assetId: number): Promise<NetworkAsset |
     new Date().toISOString(),
     updated.alert_mode,
     updated.status === 'offline'
-      ? `Teste manual de ping falhou: ativo ${updated.name} (${updated.ip_address}) sem resposta.`
+      ? `Teste manual de ping falhou: ativo ${updated.name} (${updated.ip_address}) sem resposta na rede.`
       : `Teste manual de ping concluído com sucesso em ${updated.last_ping_ms?.toFixed(1) ?? '-'} ms.`,
   );
 
@@ -482,5 +520,5 @@ export async function toggleSimulatedFault(
   } else {
     state.forcedOfflineIds.delete(assetId);
   }
-  return sampleAsset(row, true);
+  return sampleAsset(row, { isManual: true });
 }

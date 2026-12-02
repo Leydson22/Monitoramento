@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { X } from 'lucide-react';
 import type { IncidentLog, NetworkAsset, TelemetryPoint } from '../types/models';
+import type { ThemeMode } from '../hooks/useTheme';
 import { api } from '../services/api';
 import {
   alertModeLabel,
@@ -22,13 +23,27 @@ import {
 
 interface AssetDetailDrawerProps {
   asset: NetworkAsset | null;
+  theme: ThemeMode;
   onClose: () => void;
 }
 
-export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
+export function AssetDetailDrawer({ asset, theme, onClose }: AssetDetailDrawerProps) {
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [logs, setLogs] = useState<IncidentLog[]>([]);
   const [loading, setLoading] = useState(false);
+
+  const isDark = theme === 'dark';
+  const gridStroke = isDark ? '#334155' : '#e2e8f0';
+  const axisColor = isDark ? '#94a3b8' : '#64748b';
+  const pingStroke = isDark ? '#38bdf8' : '#0f172a';
+  const tooltipStyle = isDark
+    ? {
+        backgroundColor: '#0f172a',
+        border: '1px solid #334155',
+        borderRadius: '8px',
+        color: '#f1f5f9',
+      }
+    : undefined;
 
   useEffect(() => {
     if (!asset) return;
@@ -92,20 +107,28 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
 
         <div className="p-5 sm:p-6 space-y-6">
           {/* Asset Configuration Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pb-5 border-b border-slate-200 text-sm">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-5 border-b border-slate-200 text-sm">
             <div>
               <p className="text-xs text-slate-500">Estado Atual</p>
               <p className="mt-1 font-semibold text-slate-900">{statusLabel(asset.status)}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Tipo de Alerta</p>
-              <p className="mt-1 font-medium text-slate-900">{alertModeLabel(asset.alert_mode)}</p>
+              <p className="text-xs text-slate-500">Perda de Pacotes</p>
+              <p className="mt-1 font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                {asset.packet_loss_pct}%
+              </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">E-mail de Alerta</p>
-              <p className="mt-1 font-mono text-xs text-slate-700 truncate">
-                {asset.alert_email || 'Somente tela'}
+              <p className="text-xs text-slate-500">Última Verificação</p>
+              <p className="mt-1 font-mono text-xs text-slate-700 tabular-nums">
+                {asset.last_checked_at
+                  ? new Date(asset.last_checked_at).toLocaleTimeString('pt-BR')
+                  : 'Aguardando'}
               </p>
+            </div>
+            <div>
+              <p className="text-xs text-slate-500">Tipo de Alerta</p>
+              <p className="mt-1 font-medium text-slate-900">{alertModeLabel(asset.alert_mode)}</p>
             </div>
           </div>
 
@@ -123,16 +146,17 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                     <div className="mt-3 h-48 w-full">
                       <ResponsiveContainer width="100%" height="100%">
                         <AreaChart data={history} margin={{ top: 5, right: 8, left: -16, bottom: 0 }}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                          <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
-                          <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: '#64748b' }} />
-                          <Tooltip />
+                          <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                          <XAxis dataKey="label" tick={{ fontSize: 11, fill: axisColor }} />
+                          <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: axisColor }} />
+                          <Tooltip contentStyle={tooltipStyle} />
                           <Area
                             type="monotone"
                             dataKey="cpu_usage"
                             name="CPU (%)"
                             stroke="#0284c7"
-                            fill="#e0f2fe"
+                            fill={isDark ? '#0369a1' : '#e0f2fe'}
+                            fillOpacity={isDark ? 0.3 : 1}
                             strokeWidth={2}
                             connectNulls={false}
                           />
@@ -140,9 +164,9 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                             type="monotone"
                             dataKey="memory_usage"
                             name="Memória (%)"
-                            stroke="#0f766e"
-                            fill="#ccfbf1"
-                            fillOpacity={0.4}
+                            stroke="#14b8a6"
+                            fill={isDark ? '#0f766e' : '#ccfbf1'}
+                            fillOpacity={isDark ? 0.25 : 0.4}
                             strokeWidth={2}
                             connectNulls={false}
                           />
@@ -160,15 +184,15 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                       <div className="mt-3 h-40 w-full">
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart data={history} margin={{ top: 5, right: 8, left: -18, bottom: 0 }}>
-                            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                            <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#64748b' }} />
-                            <YAxis domain={[20, 95]} tick={{ fontSize: 10, fill: '#64748b' }} />
-                            <Tooltip />
+                            <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                            <XAxis dataKey="label" tick={{ fontSize: 10, fill: axisColor }} />
+                            <YAxis domain={[20, 95]} tick={{ fontSize: 10, fill: axisColor }} />
+                            <Tooltip contentStyle={tooltipStyle} />
                             <Line
                               type="monotone"
                               dataKey="temperature_c"
                               name="Temp (°C)"
-                              stroke="#d97706"
+                              stroke="#f59e0b"
                               strokeWidth={2}
                               dot={false}
                               connectNulls={false}
@@ -185,15 +209,15 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                       <div className="mt-3 h-40 w-full">
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart data={history} margin={{ top: 5, right: 8, left: -12, bottom: 0 }}>
-                            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                            <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#64748b' }} />
-                            <YAxis tick={{ fontSize: 10, fill: '#64748b' }} />
-                            <Tooltip />
+                            <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                            <XAxis dataKey="label" tick={{ fontSize: 10, fill: axisColor }} />
+                            <YAxis tick={{ fontSize: 10, fill: axisColor }} />
+                            <Tooltip contentStyle={tooltipStyle} />
                             <Line
                               type="monotone"
                               dataKey="network_rx_mbps"
                               name="Download (Mbps)"
-                              stroke="#0284c7"
+                              stroke="#38bdf8"
                               strokeWidth={2}
                               dot={false}
                               connectNulls={false}
@@ -202,7 +226,7 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                               type="monotone"
                               dataKey="network_tx_mbps"
                               name="Upload (Mbps)"
-                              stroke="#6366f1"
+                              stroke="#818cf8"
                               strokeWidth={2}
                               dot={false}
                               connectNulls={false}
@@ -228,15 +252,15 @@ export function AssetDetailDrawer({ asset, onClose }: AssetDetailDrawerProps) {
                 <div className="mt-3 h-40 w-full">
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={history} margin={{ top: 5, right: 8, left: -18, bottom: 0 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
-                      <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
-                      <Tooltip />
+                      <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: axisColor }} />
+                      <YAxis tick={{ fontSize: 11, fill: axisColor }} />
+                      <Tooltip contentStyle={tooltipStyle} />
                       <Line
                         type="monotone"
                         dataKey="ping_ms"
                         name="Ping (ms)"
-                        stroke="#0f172a"
+                        stroke={pingStroke}
                         strokeWidth={2}
                         dot={{ r: 2 }}
                         connectNulls={false}

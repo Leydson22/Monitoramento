@@ -100,9 +100,29 @@ export function initDatabase(): void {
       body TEXT NOT NULL,
       category TEXT NOT NULL CHECK(category IN ('alerta_ativo', 'recuperacao_senha')),
       delivery_status TEXT NOT NULL CHECK(delivery_status IN ('enviado_smtp', 'caixa_local')),
+      error_message TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS smtp_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL DEFAULT 0,
+      host TEXT NOT NULL DEFAULT '',
+      port INTEGER NOT NULL DEFAULT 587,
+      secure INTEGER NOT NULL DEFAULT 0,
+      user TEXT NOT NULL DEFAULT '',
+      pass TEXT NOT NULL DEFAULT '',
+      from_email TEXT NOT NULL DEFAULT 'netpulse@local.lan',
+      reject_unauthorized INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
+
+  // Non-destructive migration for existing databases created before error_message column
+  const outboxCols = db.prepare('PRAGMA table_info(email_outbox)').all() as Array<{ name: string }>;
+  if (!outboxCols.some((c) => c.name === 'error_message')) {
+    db.exec("ALTER TABLE email_outbox ADD COLUMN error_message TEXT NOT NULL DEFAULT ''");
+  }
 
   seedInitialAssetsIfEmpty();
 }
@@ -426,6 +446,64 @@ export function mapIncidentRow(row: RawIncidentRow): IncidentLog {
     ...row,
     email_sent: Boolean(row.email_sent),
   };
+}
+
+export interface RawSmtpSettingsRow {
+  id: number;
+  enabled: number;
+  host: string;
+  port: number;
+  secure: number;
+  user: string;
+  pass: string;
+  from_email: string;
+  reject_unauthorized: number;
+  updated_at: string;
+}
+
+export function getStoredSmtpSettings(): RawSmtpSettingsRow | undefined {
+  return db
+    .prepare('SELECT * FROM smtp_settings WHERE id = 1')
+    .get() as RawSmtpSettingsRow | undefined;
+}
+
+export function saveStoredSmtpSettings(params: {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+  from_email: string;
+  reject_unauthorized: boolean;
+}): RawSmtpSettingsRow {
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO smtp_settings (
+       id, enabled, host, port, secure, user, pass, from_email, reject_unauthorized, updated_at
+     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       enabled = excluded.enabled,
+       host = excluded.host,
+       port = excluded.port,
+       secure = excluded.secure,
+       user = excluded.user,
+       pass = excluded.pass,
+       from_email = excluded.from_email,
+       reject_unauthorized = excluded.reject_unauthorized,
+       updated_at = excluded.updated_at`,
+  ).run(
+    params.enabled ? 1 : 0,
+    params.host,
+    params.port,
+    params.secure ? 1 : 0,
+    params.user,
+    params.pass,
+    params.from_email,
+    params.reject_unauthorized ? 1 : 0,
+    nowIso,
+  );
+  return getStoredSmtpSettings()!;
 }
 
 export function listAllEmailOutbox(includeRecovery: boolean): EmailOutboxItem[] {
