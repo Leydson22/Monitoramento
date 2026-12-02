@@ -54,6 +54,14 @@ function formatMetric(value: number | null, suffix: string): string {
   return `${value.toFixed(1)}${suffix}`;
 }
 
+function formatBandwidth(mbps: number | null): string {
+  if (mbps === null || !Number.isFinite(mbps)) return '—';
+  if (mbps >= 10) return `${Math.round(mbps)} Mbps`;
+  if (mbps >= 1) return `${mbps.toFixed(1)} Mbps`;
+  const kbps = Math.round(mbps * 1000);
+  return `${kbps} Kbps`;
+}
+
 function formatLastChecked(iso: string | null): string {
   if (!iso) return 'Aguardando verificação';
   const d = new Date(iso);
@@ -513,9 +521,7 @@ export function MonitoringView({
                         <span>Rede</span>
                       </p>
                       <p className="mt-1 font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                        {asset.network_rx_mbps !== null
-                          ? `${Math.round(asset.network_rx_mbps)} Mbps`
-                          : '—'}
+                        {formatBandwidth(asset.network_rx_mbps)}
                       </p>
                     </div>
 
@@ -539,6 +545,15 @@ export function MonitoringView({
                       </p>
                     </div>
                   </div>
+
+                  {!isOffline &&
+                    asset.cpu_usage === null &&
+                    asset.memory_usage === null &&
+                    asset.temperature_c === null && (
+                      <p className="mt-2.5 text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                        Ping ICMP ativo. Para exibir CPU, memória, temperatura e rede de um dispositivo remoto, execute o agente Python (<span className="font-mono">netpulse_local.py --agent</span>) nele — ou monitore esta máquina pelo IP local (<span className="font-mono">127.0.0.1</span>).
+                      </p>
+                    )}
 
                   {/* Footer Metadata & Actions */}
                   <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">

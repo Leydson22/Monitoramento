@@ -338,11 +338,10 @@ export function LogsView({ userRole }: LogsViewProps) {
           <button
             type="button"
             onClick={() => setTab('incidents')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-              tab === 'incidents'
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${tab === 'incidents'
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
-            }`}
+              }`}
           >
             <Database className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Inatividade e Perda de Ping</span>
@@ -352,11 +351,10 @@ export function LogsView({ userRole }: LogsViewProps) {
             <button
               type="button"
               onClick={() => setTab('emails')}
-              className={`min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                tab === 'emails'
+              className={`min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${tab === 'emails'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
-              }`}
+                }`}
             >
               <Mail className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Alertas e E-mails ({emails.length})</span>
@@ -498,13 +496,12 @@ export function LogsView({ userRole }: LogsViewProps) {
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
                             <span
-                              className={`text-xs font-semibold ${
-                                log.severity === 'critico'
+                              className={`text-xs font-semibold ${log.severity === 'critico'
                                   ? 'text-red-600'
                                   : log.severity === 'alerta'
                                     ? 'text-amber-700'
                                     : 'text-emerald-700'
-                              }`}
+                                }`}
                             >
                               {EVENT_LABELS[log.event_type]}
                             </span>
@@ -532,13 +529,12 @@ export function LogsView({ userRole }: LogsViewProps) {
                       <div className="flex items-start justify-between gap-2">
                         <p className="font-semibold text-sm text-slate-900">{log.asset_name}</p>
                         <span
-                          className={`text-xs font-semibold shrink-0 ${
-                            log.severity === 'critico'
+                          className={`text-xs font-semibold shrink-0 ${log.severity === 'critico'
                               ? 'text-red-600'
                               : log.severity === 'alerta'
                                 ? 'text-amber-700'
                                 : 'text-emerald-700'
-                          }`}
+                            }`}
                         >
                           {EVENT_LABELS[log.event_type]}
                         </span>
@@ -581,11 +577,10 @@ export function LogsView({ userRole }: LogsViewProps) {
 
               <div className="flex items-center gap-2">
                 <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
-                    smtpConfigured
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${smtpConfigured
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : 'bg-amber-50 border-amber-200 text-amber-800'
-                  }`}
+                    }`}
                 >
                   {smtpConfigured ? (
                     <>
@@ -615,11 +610,10 @@ export function LogsView({ userRole }: LogsViewProps) {
             {smtpFeedback && (
               <div
                 role="alert"
-                className={`mx-4 sm:mx-5 mt-4 rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
-                  smtpFeedback.type === 'success'
+                className={`mx-4 sm:mx-5 mt-4 rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${smtpFeedback.type === 'success'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : 'bg-red-50 border-red-200 text-red-900'
-                }`}
+                  }`}
               >
                 {smtpFeedback.type === 'success' ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -860,13 +854,12 @@ export function LogsView({ userRole }: LogsViewProps) {
                             </span>
                             <span aria-hidden="true">·</span>
                             <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                                isSent
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${isSent
                                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                   : hasSmtpError
                                     ? 'bg-red-50 text-red-700 border border-red-200'
                                     : 'bg-slate-100 text-slate-700 border border-slate-200'
-                              }`}
+                                }`}
                             >
                               {isSent
                                 ? 'Enviado via SMTP'

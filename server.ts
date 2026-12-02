@@ -40,6 +40,7 @@ import {
   enrichAssetWithRuntime,
   getActiveScreenAlerts,
   getAssetHistory,
+  ingestRemoteTelemetry,
   isEngineRunning,
   isSmtpConfigured,
   probeAllAssetsNow,
@@ -806,6 +807,43 @@ app.post(
     res.json(buildMonitoringSnapshot());
   },
 );
+
+app.post('/api/telemetry/ingest', async (req: Request, res: Response) => {
+  const requiredKey = process.env.TELEMETRY_API_KEY?.trim();
+  if (requiredKey) {
+    const provided = String(req.headers['x-telemetry-key'] ?? '').trim();
+    if (!provided || !safeCompareStrings(provided, requiredKey)) {
+      res.status(401).json({ error: 'Chave de telemetria inválida.' });
+      return;
+    }
+  }
+
+  const body = req.body ?? {};
+  const remoteIpRaw = req.socket.remoteAddress ?? '';
+  const inferredIp = remoteIpRaw.replace(/^::ffff:/, '');
+  const targetIp = typeof body.ip_address === 'string' && body.ip_address.trim()
+    ? body.ip_address.trim()
+    : inferredIp;
+
+  const updated = await ingestRemoteTelemetry({
+    asset_id: body.asset_id !== undefined ? Number(body.asset_id) : undefined,
+    ip_address: targetIp,
+    cpu_usage: body.cpu_usage,
+    memory_usage: body.memory_usage,
+    temperature_c: body.temperature_c,
+    network_rx_mbps: body.network_rx_mbps,
+    network_tx_mbps: body.network_tx_mbps,
+  });
+
+  if (!updated) {
+    res.status(404).json({
+      error: `Nenhum ativo cadastrado encontrado para o IP ${targetIp}. Cadastre este IP no NetPulse primeiro.`,
+    });
+    return;
+  }
+
+  res.json({ ok: true, asset: updated });
+});
 
 app.get('/api/monitoring/assets/:id/history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const assetId = Number(req.params.id);

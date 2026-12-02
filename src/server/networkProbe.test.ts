@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isLocalHostTarget, parsePingOutput } from './networkProbe';
+import { isLocalHostTarget, parsePingOutput, parseWindowsSensorJson } from './networkProbe';
 
 test('parsePingOutput parses Windows PT-BR reachable sub-millisecond reply', () => {
   const output = `
@@ -87,4 +87,16 @@ test('isLocalHostTarget identifies loopback addresses and rejects remote IPs', (
   assert.equal(isLocalHostTarget('127.0.0.1'), true);
   assert.equal(isLocalHostTarget('localhost'), true);
   assert.equal(isLocalHostTarget('8.8.8.8'), false);
+});
+
+test('parseWindowsSensorJson parses temperature and converts bytes/sec to Mbps', () => {
+  const parsed = parseWindowsSensorJson('{"temp":48.6,"rxBps":1250000,"txBps":625000}');
+  assert.equal(parsed.temperatureC, 48.6);
+  assert.equal(parsed.networkRxMbps, 10);
+  assert.equal(parsed.networkTxMbps, 5);
+
+  const invalidTemp = parseWindowsSensorJson('{"temp":250,"rxBps":0,"txBps":0}');
+  assert.equal(invalidTemp.temperatureC, null);
+  assert.equal(invalidTemp.networkRxMbps, 0);
+  assert.equal(invalidTemp.networkTxMbps, 0);
 });

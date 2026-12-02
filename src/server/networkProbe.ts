@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import fs from 'fs';
 import os from 'os';
 import { performance } from 'perf_hooks';
 import { isValidIpOrHost } from '../utils/validation';
@@ -13,6 +14,9 @@ export interface ProbeResult {
 export interface LocalHostTelemetry {
   cpuUsage: number | null;
   memoryUsage: number | null;
+  temperatureC: number | null;
+  networkRxMbps: number | null;
+  networkTxMbps: number | null;
 }
 
 function extractFailureReason(output: string): string {
@@ -41,8 +45,8 @@ export function parsePingOutput(
   const safeElapsed = Math.max(0.5, Number(elapsedMs.toFixed(1)));
 
   if (platform === 'win32') {
-    // On Windows, ping.exe can exit with code 0 even on "Destination host unreachable".
-    // Only a genuine ICMP Echo Reply includes "TTL=<number>".
+    // No Windows, ping.exe pode retornar código 0 mesmo em "Host de destino inacessível".
+    // Apenas uma resposta ICMP Echo Reply real contém "TTL=<número>".
     const hasReplyTtl = /TTL=\d+/i.test(output);
     if (!hasReplyTtl) {
       return {
@@ -154,8 +158,6 @@ export function probeHost(target: string, timeoutMs = 1500): Promise<ProbeResult
   });
 }
 
-let prevCpuSnapshot: { idle: number; total: number } | null = null;
-
 function readCpuTotals(): { idle: number; total: number } {
   const cpus = os.cpus();
   let idle = 0;
@@ -171,6 +173,9 @@ function readCpuTotals(): { idle: number; total: number } {
   }
   return { idle, total };
 }
+
+// Inicializa o baseline na carga do módulo para que a primeira coleta já retorne CPU real
+let prevCpuSnapshot: { idle: number; total: number } = readCpuTotals();
 
 export function isLocalHostTarget(target: string): boolean {
   const normalized = target.trim().toLowerCase();
@@ -195,17 +200,164 @@ export function isLocalHostTarget(target: string): boolean {
   return false;
 }
 
-export function collectLocalHostTelemetry(): LocalHostTelemetry {
+export function parseWindowsSensorJson(rawJson: string): {
+  temperatureC: number | null;
+  networkRxMbps: number | null;
+  networkTxMbps: number | null;
+} {
+  try {
+    const data = JSON.parse(rawJson.trim()) as {
+      temp?: number | null;
+      rxBps?: number | null;
+      txBps?: number | null;
+    };
+    const tempVal =
+      typeof data.temp === 'number' && Number.isFinite(data.temp) && data.temp >= 5 && data.temp <= 115
+        ? Number(data.temp.toFixed(1))
+        : null;
+    const rxMbps =
+      typeof data.rxBps === 'number' && Number.isFinite(data.rxBps) && data.rxBps >= 0
+        ? Number(((data.rxBps * 8) / 1_000_000).toFixed(2))
+        : null;
+    const txMbps =
+      typeof data.txBps === 'number' && Number.isFinite(data.txBps) && data.txBps >= 0
+        ? Number(((data.txBps * 8) / 1_000_000).toFixed(2))
+        : null;
+    return {
+      temperatureC: tempVal,
+      networkRxMbps: rxMbps,
+      networkTxMbps: txMbps,
+    };
+  } catch {
+    return {
+      temperatureC: null,
+      networkRxMbps: null,
+      networkTxMbps: null,
+    };
+  }
+}
+
+let cachedExtraSensors: {
+  temperatureC: number | null;
+  networkRxMbps: number | null;
+  networkTxMbps: number | null;
+  fetchedAt: number;
+} = {
+  temperatureC: null,
+  networkRxMbps: null,
+  networkTxMbps: null,
+  fetchedAt: 0,
+};
+let extraSensorsInFlight: Promise<void> | null = null;
+const EXTRA_SENSOR_TTL_MS = 3000;
+
+function readWindowsExtraSensors(): Promise<{
+  temperatureC: number | null;
+  networkRxMbps: number | null;
+  networkTxMbps: number | null;
+}> {
+  const psScript = `
+$temp = $null
+try {
+  $zones = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue
+  $vals = @()
+  foreach ($z in $zones) {
+    if ($z.HighPrecisionTemperature -and $z.HighPrecisionTemperature -gt 2731) {
+      $c = ($z.HighPrecisionTemperature / 10.0) - 273.15
+      if ($c -ge 5 -and $c -le 115) { $vals += $c }
+    } elseif ($z.Temperature -and $z.Temperature -gt 273) {
+      $c = $z.Temperature - 273.15
+      if ($c -ge 5 -and $c -le 115) { $vals += $c }
+    }
+  }
+  if ($vals.Count -gt 0) { $temp = [math]::Round(($vals | Measure-Object -Maximum).Maximum, 1) }
+} catch {}
+$rx = 0
+$tx = 0
+try {
+  $nics = Get-CimInstance -ClassName Win32_PerfFormattedData_Tcpip_NetworkInterface -ErrorAction SilentlyContinue
+  foreach ($n in $nics) {
+    if ($n.BytesReceivedPersec) { $rx += [double]$n.BytesReceivedPersec }
+    if ($n.BytesSentPersec) { $tx += [double]$n.BytesSentPersec }
+  }
+} catch {}
+@{ temp = $temp; rxBps = $rx; txBps = $tx } | ConvertTo-Json -Compress
+`.trim();
+
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { timeout: 4000, windowsHide: true, maxBuffer: 32 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve({ temperatureC: null, networkRxMbps: null, networkTxMbps: null });
+          return;
+        }
+        resolve(parseWindowsSensorJson(stdout));
+      },
+    );
+  });
+}
+
+function readLinuxThermalC(): number | null {
+  try {
+    const base = '/sys/class/thermal';
+    if (!fs.existsSync(base)) return null;
+    const dirs = fs.readdirSync(base).filter((d) => d.startsWith('thermal_zone'));
+    let maxC: number | null = null;
+    for (const dir of dirs) {
+      const raw = fs.readFileSync(`${base}/${dir}/temp`, 'utf8').trim();
+      const val = Number(raw);
+      if (!Number.isFinite(val)) continue;
+      const c = val > 1000 ? val / 1000 : val;
+      if (c >= 5 && c <= 115 && (maxC === null || c > maxC)) {
+        maxC = Number(c.toFixed(1));
+      }
+    }
+    return maxC;
+  } catch {
+    return null;
+  }
+}
+
+async function refreshExtraSensorsIfStale(): Promise<void> {
+  if (Date.now() - cachedExtraSensors.fetchedAt < EXTRA_SENSOR_TTL_MS) {
+    return;
+  }
+  if (extraSensorsInFlight) {
+    await extraSensorsInFlight;
+    return;
+  }
+  extraSensorsInFlight = (async () => {
+    try {
+      if (process.platform === 'win32') {
+        const res = await readWindowsExtraSensors();
+        cachedExtraSensors = { ...res, fetchedAt: Date.now() };
+      } else {
+        cachedExtraSensors = {
+          temperatureC: readLinuxThermalC(),
+          networkRxMbps: null,
+          networkTxMbps: null,
+          fetchedAt: Date.now(),
+        };
+      }
+    } finally {
+      extraSensorsInFlight = null;
+    }
+  })();
+  await extraSensorsInFlight;
+}
+
+export async function collectLocalHostTelemetry(): Promise<LocalHostTelemetry> {
   const current = readCpuTotals();
   let cpuUsage: number | null = null;
 
-  if (prevCpuSnapshot) {
-    const idleDelta = current.idle - prevCpuSnapshot.idle;
-    const totalDelta = current.total - prevCpuSnapshot.total;
-    if (totalDelta > 0) {
-      const pct = ((totalDelta - idleDelta) / totalDelta) * 100;
-      cpuUsage = Number(Math.max(0, Math.min(100, pct)).toFixed(1));
-    }
+  const idleDelta = current.idle - prevCpuSnapshot.idle;
+  const totalDelta = current.total - prevCpuSnapshot.total;
+  if (totalDelta > 0) {
+    const pct = ((totalDelta - idleDelta) / totalDelta) * 100;
+    cpuUsage = Number(Math.max(0, Math.min(100, pct)).toFixed(1));
   }
   prevCpuSnapshot = current;
 
@@ -216,5 +368,13 @@ export function collectLocalHostTelemetry(): LocalHostTelemetry {
       ? Number(Math.max(0, Math.min(100, ((totalMem - freeMem) / totalMem) * 100)).toFixed(1))
       : null;
 
-  return { cpuUsage, memoryUsage };
+  await refreshExtraSensorsIfStale();
+
+  return {
+    cpuUsage,
+    memoryUsage,
+    temperatureC: cachedExtraSensors.temperatureC,
+    networkRxMbps: cachedExtraSensors.networkRxMbps,
+    networkTxMbps: cachedExtraSensors.networkTxMbps,
+  };
 }

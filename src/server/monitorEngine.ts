@@ -21,6 +21,26 @@ const MAX_HISTORY_POINTS = 28;
 const SCHEDULER_POLL_MS = 1000;
 const MAX_CONCURRENT_PROBES = 8;
 const PING_TIMEOUT_MS = 1500;
+const REMOTE_TELEMETRY_TTL_MS = 30_000;
+
+export interface RemoteTelemetryPayload {
+  ip_address?: string;
+  asset_id?: number;
+  cpu_usage?: number | null;
+  memory_usage?: number | null;
+  temperature_c?: number | null;
+  network_rx_mbps?: number | null;
+  network_tx_mbps?: number | null;
+}
+
+interface StoredRemoteTelemetry {
+  cpuUsage: number | null;
+  memoryUsage: number | null;
+  temperatureC: number | null;
+  networkRxMbps: number | null;
+  networkTxMbps: number | null;
+  receivedAt: number;
+}
 
 interface RuntimeState {
   historyByAsset: Map<number, TelemetryPoint[]>;
@@ -28,6 +48,7 @@ interface RuntimeState {
   activeAlerts: Map<number, ActiveScreenAlert>;
   openIncidentByAsset: Map<number, number>;
   lastSampledMsByAsset: Map<number, number>;
+  remoteTelemetryByAsset: Map<number, StoredRemoteTelemetry>;
   inFlightAssetIds: Set<number>;
   engineRunning: boolean;
   tickInProgress: boolean;
@@ -40,6 +61,7 @@ const state: RuntimeState = {
   activeAlerts: new Map(),
   openIncidentByAsset: new Map(),
   lastSampledMsByAsset: new Map(),
+  remoteTelemetryByAsset: new Map(),
   inFlightAssetIds: new Set(),
   engineRunning: true,
   tickInProgress: false,
@@ -130,14 +152,28 @@ async function sampleAsset(
 
     let nextCpu: number | null = null;
     let nextMem: number | null = null;
-    const nextTemp: number | null = null;
-    const nextRx: number | null = null;
-    const nextTx: number | null = null;
+    let nextTemp: number | null = null;
+    let nextRx: number | null = null;
+    let nextTx: number | null = null;
 
-    if (pingOk && freshAsset.asset_type !== 'periferico' && isLocalHostTarget(freshAsset.ip_address)) {
-      const localStats = collectLocalHostTelemetry();
-      nextCpu = localStats.cpuUsage;
-      nextMem = localStats.memoryUsage;
+    if (pingOk && freshAsset.asset_type !== 'periferico') {
+      if (isLocalHostTarget(freshAsset.ip_address)) {
+        const localStats = await collectLocalHostTelemetry();
+        nextCpu = localStats.cpuUsage;
+        nextMem = localStats.memoryUsage;
+        nextTemp = localStats.temperatureC;
+        nextRx = localStats.networkRxMbps;
+        nextTx = localStats.networkTxMbps;
+      } else {
+        const remote = state.remoteTelemetryByAsset.get(freshAsset.id);
+        if (remote && Date.now() - remote.receivedAt <= REMOTE_TELEMETRY_TTL_MS) {
+          nextCpu = remote.cpuUsage;
+          nextMem = remote.memoryUsage;
+          nextTemp = remote.temperatureC;
+          nextRx = remote.networkRxMbps;
+          nextTx = remote.networkTxMbps;
+        }
+      }
     }
 
     const evaluation = evaluateAssetStatus({
@@ -475,6 +511,42 @@ export function clearAssetRuntime(assetId: number): void {
   state.activeAlerts.delete(assetId);
   state.openIncidentByAsset.delete(assetId);
   state.lastSampledMsByAsset.delete(assetId);
+  state.remoteTelemetryByAsset.delete(assetId);
+}
+
+function sanitizeMetric(val: unknown, min: number, max: number): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return Number(n.toFixed(2));
+}
+
+export async function ingestRemoteTelemetry(
+  payload: RemoteTelemetryPayload,
+): Promise<NetworkAsset | null> {
+  let row: RawAssetRow | undefined;
+  if (Number.isInteger(payload.asset_id) && (payload.asset_id ?? 0) > 0) {
+    row = db
+      .prepare('SELECT * FROM network_assets WHERE id = ?')
+      .get(payload.asset_id) as RawAssetRow | undefined;
+  } else if (payload.ip_address && payload.ip_address.trim()) {
+    row = db
+      .prepare('SELECT * FROM network_assets WHERE ip_address = ? LIMIT 1')
+      .get(payload.ip_address.trim()) as RawAssetRow | undefined;
+  }
+
+  if (!row) return null;
+
+  state.remoteTelemetryByAsset.set(row.id, {
+    cpuUsage: sanitizeMetric(payload.cpu_usage, 0, 100),
+    memoryUsage: sanitizeMetric(payload.memory_usage, 0, 100),
+    temperatureC: sanitizeMetric(payload.temperature_c, 0, 130),
+    networkRxMbps: sanitizeMetric(payload.network_rx_mbps, 0, 100_000),
+    networkTxMbps: sanitizeMetric(payload.network_tx_mbps, 0, 100_000),
+    receivedAt: Date.now(),
+  });
+
+  return sampleAsset(row, { isManual: true });
 }
 
 export async function triggerManualPing(assetId: number): Promise<NetworkAsset | null> {
