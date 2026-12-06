@@ -1,19 +1,37 @@
 
-# 🌐 MONITORAMENTO
 
-## INTELLIGENT NETWORK MONITORING PLATFORM
+<h1 align="center">🌐 PLATAFORMA INTELIGENTE DE MONITORAMENTO DE REDES</h1>
 
 <p align="center">
-  <strong>Uma plataforma completa para monitoramento, descoberta, inventário e gestão inteligente de ativos de rede.</strong>
+  <strong>
+    Uma plataforma completa para monitoramento, descoberta, inventário
+    e gestão inteligente de ativos de rede.
+  </strong>
 </p>
 
 <p align="center">
-  ![Version](https://img.shields.io/badge/Version-1.1.2-2563EB?style=for-the-badge)
-  ![Status](https://img.shields.io/badge/Status-Active-16A34A?style=for-the-badge)
-  ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript)
+  <img src="https://img.shields.io/badge/VERS%C3%83O-1.1.2-2563EB?style=for-the-badge" alt="Versão 1.1.2">
+  <img src="https://img.shields.io/badge/STATUS-ACTIVE-16A34A?style=for-the-badge" alt="Status Active">
+  <img src="https://img.shields.io/badge/TYPESCRIPT-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/NETWORK-MONITORING-0F172A?style=flat-square">
+  <img src="https://img.shields.io/badge/ASSET-INVENTORY-0F172A?style=flat-square">
+  <img src="https://img.shields.io/badge/NETWORK-DISCOVERY-0F172A?style=flat-square">
+  <img src="https://img.shields.io/badge/AUDIT-LOGS-0F172A?style=flat-square">
 </p>
 
 ---
+
+## 🚀 SOBRE O PROJETO
+
+O **Monitoramento** é uma plataforma desenvolvida para proporcionar controle, visibilidade e inteligência operacional sobre a infraestrutura de redes.
+
+A solução centraliza informações de equipamentos, conectividade, desempenho, inventário e auditoria em uma interface web moderna e intuitiva.
+
+---
+
 
 # 🚀 SOBRE O PROJETO
 
