@@ -38,11 +38,11 @@ export function AssetDetailDrawer({ asset, theme, onClose }: AssetDetailDrawerPr
   const pingStroke = isDark ? '#38bdf8' : '#0f172a';
   const tooltipStyle = isDark
     ? {
-        backgroundColor: '#0f172a',
-        border: '1px solid #334155',
-        borderRadius: '8px',
-        color: '#f1f5f9',
-      }
+      backgroundColor: '#0f172a',
+      border: '1px solid #334155',
+      borderRadius: '8px',
+      color: '#f1f5f9',
+    }
     : undefined;
 
   useEffect(() => {
